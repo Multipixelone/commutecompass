@@ -77,6 +77,37 @@ and advisory session-status contract, including versioned HA declarations for
 the infra owner. Legacy defaults remain unchanged. The implementation does not
 activate v1, publish upstream, edit infra, or establish live-device behavior.
 
+## Optional bedroom lighting relay
+
+The relay is **off by default**. Only `COMMUTECOMPASS_BEDROOM_LIGHTING=1`
+in the alarm daemon's environment enables it. Unset it and restart the daemon
+to disable it. There is no TOML switch. The external controller must already
+own `/run/user/1000/bedroom-lighting`; the relay neither creates the directory
+nor grants access. It adds no listener. Only the daemon uses its existing HA
+credentials, never the controller or the files.
+
+1. The existing HA poll reads `input_text.bedroom_lighting_request`. Its state
+   is `v1:` followed by JSON with exactly `id` (32 lowercase hex digits),
+   `mode` (`day`, `night`, `wake`, `off`, or `fallback`), `at` and `end`
+   (finite Unix seconds, `0 <= at <= end`). The whole state fits in 255
+   characters. A worker atomically replaces `request.json` with those fields
+   plus `observed`, the poll time. Invalid or failed polls cannot refresh the
+   file. Observations expire after 90 seconds, independently of `end`.
+2. The controller verifies rendering and atomically replaces `ack.json` with
+   `id`, `mode` and `observed` (Unix seconds, 255 bytes maximum per file).
+   A second worker requires a current request, matching ID and mode, and an
+   observation no earlier than both `at` and first publication. Future or
+   over-15-second-old acknowledgements are rejected. Identical request
+   refreshes within the freshness window preserve first publication.
+3. The daemon posts `sensor.bedroom_lighting_ack` with the ID as state and
+   `mode` and `observed` as attributes. Failed posts can retry while fresh;
+   successful observations are not replayed for the same publication.
+
+Both workers check once per second. The alarm loop hands off only the latest
+sample and never waits for file I/O, acknowledgement delivery or worker exit.
+Lighting cannot select, delay or cancel an alarm. Scheduling, rendering and
+hardware control stay external.
+
 ## State & contracts
 
 ### Python additions

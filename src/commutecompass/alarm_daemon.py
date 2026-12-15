@@ -65,6 +65,7 @@ from commutecompass.alarm_contract import (
 from commutecompass.timeutil import now_nyc, to_nyc
 
 if TYPE_CHECKING:
+    from commutecompass.bedroom_lighting import BedroomLightingTransport
     from commutecompass.config import AlarmConfig, Config
 
 logger = logging.getLogger(__name__)
@@ -267,17 +268,37 @@ def inputs_from_states(states: dict[str, dict[str, Any]], cfg: AlarmConfig) -> I
 class HAReader:
     """Reads :class:`Inputs` from HA; never raises (returns ``ha_ok=False``)."""
 
-    def __init__(self, base_url: str, token: str, cfg: AlarmConfig) -> None:
+    def __init__(
+        self, base_url: str, token: str, cfg: AlarmConfig,
+        observe_lighting: Callable[[object], None] | None = None,
+    ) -> None:
         self._base_url = base_url
         self._token = token
         self._cfg = cfg
+        self._observe_lighting = observe_lighting
 
     def read(self) -> Inputs:
         try:
-            return inputs_from_states(fetch_states(self._base_url, self._token), self._cfg)
+            states = fetch_states(self._base_url, self._token)
         except HAUnavailable as exc:
+            self._lighting_sample(None)
             logger.warning("alarm daemon: %s — using cached alarm", exc)
             return Inputs(ha_ok=False)
+        except Exception:
+            self._lighting_sample(None)
+            raise
+        self._lighting_sample(states)
+        return inputs_from_states(states, self._cfg)
+
+    def _lighting_sample(self, states: dict[str, dict[str, Any]] | None) -> None:
+        if self._observe_lighting is not None:
+            try:
+                from commutecompass.bedroom_lighting import REQUEST_ENTITY
+
+                entity = states.get(REQUEST_ENTITY) if states is not None else None
+                self._observe_lighting(entity.get("state") if isinstance(entity, dict) else None)
+            except Exception as exc:  # noqa: BLE001 — advisory relay must not affect alarms.
+                logger.warning("bedroom lighting: poll handoff failed: %s", type(exc).__name__)
 
 
 # ─────────── State + cache ────────────────────────────────────────────────────
@@ -1483,6 +1504,7 @@ class AlarmDaemon:
     _handled_pending: datetime | None = None
     _published_mode: Mode | None = None
     _window_done_pending: datetime | None = None
+    lighting: BedroomLightingTransport | None = None
 
     def __post_init__(self) -> None:
         self.state = self.cache.load()
@@ -1661,6 +1683,12 @@ class AlarmDaemon:
 
     def run_forever(self) -> None:
         try:
+            if self.lighting is not None:
+                try:
+                    self.lighting.start()
+                except RuntimeError as exc:
+                    self.lighting.stop()
+                    logger.warning("bedroom lighting: worker startup failed: %s", type(exc).__name__)
             if self.activity_monitor is not None:
                 self.activity_monitor.start()
             while self._running:
@@ -1672,6 +1700,8 @@ class AlarmDaemon:
                     self.sleep(chunk)
                     remaining -= chunk
         finally:
+            if self.lighting is not None:
+                self.lighting.stop()
             if self.activity_monitor is not None:
                 try:
                     self.activity_monitor.stop()
@@ -1781,25 +1811,35 @@ def build_daemon(config: Config) -> AlarmDaemon:
         return call_service(base_url, token, "input_text", "set_value",
                             {"entity_id": cfg.window.window_done_entity, "value": _key(instant)})
 
-    def publish_status(payload: dict[str, Any]) -> bool:
+    def publish_entity(entity: str, payload: dict[str, Any]) -> bool:
         # One attempt with phase/inactivity timeouts, not a total wall-clock deadline.
         # Inspect headers only: an arbitrary/trickling response body must not delay controls.
         try:
             timeout = httpx.Timeout(connect=0.5, read=0.5, write=0.5, pool=0.5)
             with httpx.Client(timeout=timeout) as client, client.stream(
-                "POST", f"{base_url.rstrip('/')}/api/states/{cfg.status_entity}",
+                "POST", f"{base_url.rstrip('/')}/api/states/{entity}",
                 headers={"Authorization": f"Bearer {token}"}, json=payload,
             ) as response:
                 if not 200 <= response.status_code < 300:
                     logger.warning("alarm daemon: status export returned %s", response.status_code)
                     return False
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("alarm daemon: status export failed: %s", exc)
+            logger.warning("alarm daemon: status export failed: %s", type(exc).__name__)
             return False
         return True
 
+    lighting = None
+    if os.environ.get("COMMUTECOMPASS_BEDROOM_LIGHTING") == "1":
+        from commutecompass.bedroom_lighting import ACK_ENTITY, BedroomLightingTransport
+
+        lighting = BedroomLightingTransport(lambda payload: publish_entity(ACK_ENTITY, payload))
+
+    def publish_status(payload: dict[str, Any]) -> bool:
+        return publish_entity(cfg.status_entity, payload)
+
     return AlarmDaemon(
-        reader=HAReader(base_url, token, cfg).read,
+        reader=HAReader(base_url, token, cfg, lighting.observe if lighting is not None else None).read,
+        lighting=lighting,
         player=PipeWirePlayer(cfg.sink, sound, initial_volume=cfg.ramp_start_percent / 100,
                               ramp_seconds=cfg.ramp_seconds),
         cache=AlarmCache(cache_path),

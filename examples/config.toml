@@ -213,6 +213,8 @@ mode = "bicycling"
 
 # ── Wake & nap alarm (HA owns nap caps and final next-alarm selection) ──────────
 [alarm]
+# Optional bedroom relay: off by default. Only the daemon environment variable
+# COMMUTECOMPASS_BEDROOM_LIGHTING=1 opts in; see docs/alarm-design.md.
 enabled = false
 fallback_time = "12:00"          # HH:MM NYC; BASE final with window on, latest wake with it off
 wake_lead_minutes = 0
