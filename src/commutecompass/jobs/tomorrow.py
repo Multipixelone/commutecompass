@@ -18,11 +18,14 @@ Sequence:
 from __future__ import annotations
 
 import logging
+import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from commutecompass.calendar_client import CalendarClient
+from commutecompass.clarification_delivery import observe_window
 from commutecompass.config import Config
 from commutecompass.ha_client import push_tomorrow_alarm
 from commutecompass.planner import plan_event
@@ -68,7 +71,17 @@ def run(config: Config, *, dry_run: bool = False) -> Plan | None:
     )
     day_start, day_end = logical_day_bounds_nyc(tomorrow_ref)
 
-    plans = plan_window(config, day_start, day_end)
+    if dry_run:
+        with TemporaryDirectory(prefix="tomorrow-dry-run-") as root:
+            plans = plan_window(preview_config(config, Path(root)), day_start, day_end)
+    else:
+        fetched_at = now_nyc()
+        plans = plan_window(config, day_start, day_end)
+        if plans is not None:
+            observe_window(
+                Store(config.paths.db_path), plans, day_start, day_end, fetched_at,
+                initialize_empty=True,
+            )
     if plans is None:
         return None
     chosen = _push_earliest(config, plans, dry_run=dry_run)
@@ -77,13 +90,30 @@ def run(config: Config, *, dry_run: bool = False) -> Plan | None:
     return chosen
 
 
+def preview_config(config: Config, root: Path) -> Config:
+    """Copy mutable planning inputs so a preview cannot write live state or tokens."""
+    db = Path(config.paths.db_path)
+    for suffix in ("", "-wal", "-shm"):
+        source = Path(str(db) + suffix)
+        if source.exists():
+            shutil.copyfile(source, root / ("state.db" + suffix))
+    token = Path(config.paths.oauth_token_path)
+    if token.exists():
+        shutil.copyfile(token, root / "oauth.json")
+    paths = config.paths.model_copy(update={
+        "db_path": str(root / "state.db"), "oauth_token_path": str(root / "oauth.json"),
+    })
+    return config.model_copy(update={"paths": paths})
+
+
 def _publish_alarm_safe(config: Config, day_start: datetime, plans: list[Plan]) -> None:
     """Re-publish the wake alarm with already-planned tomorrow plans; never raises."""
     from commutecompass.alarm import publish_safe
 
     # Do not force a day: an early invocation must preserve today's active wake,
     # while late-night calls must never replace tomorrow's wake with past today.
-    publish_safe(config, planned={day_start.date(): plans})
+    # Tomorrow's stdout goes to the journal, not the notification relay.
+    publish_safe(config, planned={day_start.date(): plans}, stdout_relay=False)
 
 
 def plan_window(

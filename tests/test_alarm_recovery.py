@@ -1,6 +1,7 @@
 """Safety recovery and cross-logical-day anchor regression coverage."""
 from __future__ import annotations
 
+import logging
 import tempfile
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
@@ -9,13 +10,14 @@ from typing import Literal
 from unittest.mock import Mock, patch
 
 import pytest
-from test_alarm import _config, _nyc, _plan, _provider
+from test_alarm import _commute_plan, _config, _nyc, _plan, _provider
 
-from commutecompass.alarm import AlarmError, compute_wake, publish, wake_for_day
-from commutecompass.alarm_state import save_last_publish
+from commutecompass.alarm import AlarmError, WakeResult, compute_wake, publish, wake_for_day
+from commutecompass.alarm_state import ManualWake, save_last_publish, save_manual
 from commutecompass.config import Config
 from commutecompass.models import Plan
 from commutecompass.notify import STDOUT_MSG_END, STDOUT_MSG_START
+from commutecompass.store import Store
 from commutecompass.timeutil import logical_day_bounds_nyc
 
 
@@ -321,6 +323,132 @@ def test_warning_delivery_failure_never_blocks_publish(tmp_path: Path, caplog: p
     assert "ALARM SAFETY" in caplog.text
 
 
+def test_same_location_incident_warns_once_across_job_publishers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _config(tmp_path)
+    first_poll = _nyc(2026, 10, 15, 14)
+    event_day = date(2026, 10, 16)
+    caplog.set_level(logging.INFO, logger="commutecompass.alarm")
+
+    def plan_window(config: Config, start: datetime, end: datetime) -> list[Plan]:
+        if start.date() != event_day:
+            return []
+        return [_plan(_nyc(2026, 10, 16, 8), error="location_unresolved")]
+
+    with patch("commutecompass.jobs.tomorrow.plan_window", side_effect=plan_window), patch(
+        "commutecompass.ha_client.call_service", return_value=True,
+    ) as service, patch("commutecompass.notify.build_notifier") as notifier:
+        notifier.return_value.send.return_value = True
+        for idx in range(25):
+            now = first_poll + timedelta(minutes=20 * idx)
+            # Poll supplies a job-local Store; tomorrow supplies its planned day.
+            # Neither shares in-memory state with the preceding invocation.
+            with patch("commutecompass.alarm.now_nyc", return_value=now):
+                if idx % 2 == 0:
+                    result, ok = publish(cfg, now=now, store=Store(cfg.paths.db_path))
+                else:
+                    snapshot = [_plan(_nyc(2026, 10, 16, 8), error="location_unresolved")]
+                    result, ok = publish(cfg, now=now, planned={event_day: snapshot})
+            assert ok
+            assert result.source == ("fallback" if idx == 0 else "retained")
+
+    notifier.return_value.send.assert_called_once()
+    assert r"cause\=location\_unresolved" in notifier.return_value.send.call_args.args[0]
+    assert [call.kwargs["data"]["wake_at"] for call in service.call_args_list] == [
+        _nyc(2026, 10, 16, 11, 23).isoformat(),
+    ] * 25
+    messages = [r.getMessage() for r in caplog.records if r.name == "commutecompass.alarm"]
+    assert sum(m.startswith("ALARM SAFETY:") and "location_unresolved" in m for m in messages) == 25
+    assert sum(m.startswith("alarm: wake_at=") for m in messages) == 25
+
+
+def test_location_incident_rearms_on_new_blocker_timing_and_successful_recovery(
+    tmp_path: Path,
+) -> None:
+    cfg = _config(tmp_path)
+    now = _nyc(2026, 10, 15, 20)
+    a = _plan(_nyc(2026, 10, 16, 8), error="location_unresolved")
+    b = _plan(_nyc(2026, 10, 16, 9), error="location_unresolved")
+    c = _plan(_nyc(2026, 10, 16, 10), error="location_unresolved")
+
+    def attempt(minute: int, *plans: Plan) -> tuple[WakeResult, bool]:
+        return publish(cfg, now=now + timedelta(minutes=minute),
+                       store=Store(cfg.paths.db_path),
+                       plans_for_day=_provider({a.event.start.date(): list(plans)}))
+
+    with patch("commutecompass.ha_client.call_service", return_value=True) as service, patch(
+        "commutecompass.notify.build_notifier",
+    ) as notifier:
+        send = notifier.return_value.send
+        send.return_value = True
+        first, ok = attempt(0, a, b)
+        assert ok and send.call_count == 1
+        subset, ok = attempt(1, a)
+        assert ok and subset.wake_at == first.wake_at and send.call_count == 1
+        new_blocker, ok = attempt(2, a, c)
+        assert ok and new_blocker.wake_at == first.wake_at and send.call_count == 2
+
+        save_manual(cfg, ManualWake(_nyc(2026, 10, 16, 7), force=True))
+        retimed, ok = attempt(3, a, c)
+        assert ok and retimed.deadline_at == _nyc(2026, 10, 16, 7)
+        assert retimed.wake_at != first.wake_at and send.call_count == 3
+
+        # A healthy calculation alone does not resolve the incident if HA never accepts it.
+        service.return_value = False
+        healthy, ok = attempt(4)
+        assert not ok and healthy.warning is None
+        service.return_value = True
+        assert attempt(5, a, c)[1] and send.call_count == 3
+
+        healthy, ok = attempt(6)
+        assert ok and healthy.warning is None and send.call_count == 3
+        recurring, ok = attempt(7, a, c)
+        assert ok and recurring.wake_at == healthy.wake_at and send.call_count == 4
+
+
+def test_other_planning_failure_is_not_suppressed_with_known_location_blocker(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    unknown = _plan(_nyc(2026, 10, 16, 8), error="location_unresolved")
+    no_route = _plan(_nyc(2026, 10, 16, 9), error="no_route")
+    day = unknown.event.start.date()
+    with patch("commutecompass.ha_client.call_service", return_value=True), patch(
+        "commutecompass.notify.build_notifier",
+    ) as notifier:
+        send = notifier.return_value.send
+        send.return_value = True
+        _, ok = publish(cfg, now=_nyc(2026, 10, 15, 20), plans_for_day=_provider({day: [unknown]}))
+        assert ok and send.call_count == 1
+        for hour in (21, 22):
+            _, ok = publish(cfg, now=_nyc(2026, 10, 15, hour),
+                            plans_for_day=_provider({day: [unknown, no_route]}))
+            assert ok
+            assert r"cause\=no\_route" in send.call_args.args[0]
+    assert send.call_count == 3
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_location_warning_retries_are_bounded(
+    tmp_path: Path, raises: bool,
+) -> None:
+    cfg = _config(tmp_path)
+    now = _nyc(2026, 10, 15, 20)
+    location = _plan(_nyc(2026, 10, 16, 8), error="location_unresolved")
+    provider = _provider({location.event.start.date(): [location]})
+    with patch("commutecompass.ha_client.call_service", return_value=True) as service, patch(
+        "commutecompass.notify.build_notifier",
+    ) as notifier:
+        send = notifier.return_value.send
+        send.return_value = False
+        if raises:
+            send.side_effect = RuntimeError("offline")
+        for seconds, expected_attempts in [(0, 1), (10, 1), (120, 2), (240, 3), (360, 3)]:
+            _, ok = publish(cfg, now=now + timedelta(seconds=seconds),
+                            store=Store(cfg.paths.db_path), plans_for_day=provider)
+            assert ok and send.call_count == expected_attempts
+    assert service.call_count == 5
+
+
 def test_dry_run_safety_does_not_create_database_or_send(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
     with patch("commutecompass.notify.build_notifier") as notifier, patch(
@@ -402,9 +530,6 @@ def test_default_dry_run_isolates_provider_writes(
 def test_repeated_retention_preserves_deadline_origin_for_manual_conflicts(
     tmp_path: Path, seed_source: str, force: bool,
 ) -> None:
-    from test_alarm import _commute_plan
-
-    from commutecompass.alarm_state import ManualWake, save_manual
     from commutecompass.config import AlarmWindowConfig
 
     cfg = _config(tmp_path, window=AlarmWindowConfig(

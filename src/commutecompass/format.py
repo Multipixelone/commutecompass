@@ -289,7 +289,8 @@ def _format_plan_summary(plan: Plan) -> str:
         icon = "📍"
     lines.append(f"{icon} *{escape_md(_sanitize_text(event.title))}* \\({escape_md(_sanitize_text(event.calendar_name))}\\)")
     if event.virtual and plan.leave_at is None and not plan.error:
-        lines.append(f"  {start_str} · 📹 video call")
+        label = "Remote" if event.location_raw or event.calendar_virtual is False else "📹 video call"
+        lines.append(f"  {start_str} · {label}")
         if plan.prep_at:
             prep_str = plan.prep_at.strftime("%I:%M %p").lstrip("0")
             lines.append(f"  Get ready: {prep_str}")

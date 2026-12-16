@@ -188,8 +188,20 @@ class Event(BaseModel):
     location_resolved: ResolvedLocation | None = None
     mode_override: Literal["transit", "driving", "walking", "bicycling"] | None = None
     # Video call (Meet/Zoom link, no physical location): nothing to commute to,
-    # but still worth a get-ready ping and wake alarm.
+    # but still worth a get-ready ping and wake alarm.  On planned events this
+    # is the *effective* classification (after overrides and clarifications).
     virtual: bool = False
+    # Calendar-derived classification before any override or clarification
+    # rule.  The planner records it on first planning and never rewrites it, so
+    # stored replans (e.g. after a rule is forgotten) start from the original
+    # calendar state.  None for freshly fetched and legacy events, meaning
+    # ``virtual`` itself is the calendar classification.
+    calendar_virtual: bool | None = None
+    # True when a configured ``location_overrides`` rule supplied the
+    # destination on the most recent planning pass (recomputed every time).
+    location_overridden: bool = False
+    # Google ``recurringEventId`` of the series this occurrence belongs to.
+    recurring_event_id: str | None = None
 
 
 class GtfsProvenance(BaseModel):

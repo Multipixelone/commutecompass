@@ -16,11 +16,8 @@ if TYPE_CHECKING:
     from commutecompass.store import Store
 
 
-def get_effective_location(
-    event: Event,
-    config: Config,
-) -> str:
-    """Apply location overrides if event matches calendar_id and title_contains."""
+def _matching_override(event: Event, config: Config) -> str | None:
+    """Return the first configured override location matching ``event``."""
     for ov in config.location_overrides:
         if ov.calendar_id != event.calendar_id:
             continue
@@ -28,7 +25,32 @@ def get_effective_location(
             return ov.location
         if ov.title_contains.lower() in event.title.lower():
             return ov.location
-    return event.location_raw or ""
+    return None
+
+
+def get_effective_location(
+    event: Event,
+    config: Config,
+) -> str:
+    """Apply location overrides if event matches calendar_id and title_contains."""
+    override = _matching_override(event, config)
+    return override if override is not None else event.location_raw or ""
+
+
+def _names_known_place(
+    raw: str, venues: VenueRegistry, ha_zones: dict[str, ZoneInfo] | None,
+) -> bool:
+    """True if ``raw`` names a configured venue or Home Assistant zone.
+
+    Named places are explicit user configuration, so an automatic remote label
+    match (e.g. a venue aliased "Online Studio") must not turn them virtual.
+    """
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    if ha_zones and stripped.lower() in ha_zones:
+        return True
+    return venues.match(stripped) is not None
 
 
 def get_effective_mode(
@@ -147,19 +169,62 @@ def plan_event(
 
     Returns a Plan with route and timing, or an error Plan on failure.
     """
+    from commutecompass import clarification
     from commutecompass.geocode import geocode
     from commutecompass.resolver import resolve
     from commutecompass.routing import estimate_route, plan_route, route_cache_key, route_timing
 
-    # Step 1: resolve location (override applied first)
-    raw_location = get_effective_location(event, config)
-    # Retain the named destination without overwriting the calendar's raw value.
-    event = event.model_copy(update={"location_effective": raw_location})
+    # Step 0: recover the calendar's own classification.  Stored events carry
+    # it in ``calendar_virtual`` (``virtual`` there is the previous effective
+    # value), so replans after a rule edit/forget start from the source state.
+    calendar_virtual = (
+        event.calendar_virtual if event.calendar_virtual is not None else event.virtual
+    )
+    override_location = _matching_override(event, config)
+    previous_effective = event.location_effective
+    event = event.model_copy(update={
+        "calendar_virtual": calendar_virtual,
+        "virtual": calendar_virtual,
+        "location_overridden": override_location is not None,
+        "location_effective": None,
+    })
 
-    # Video call with no configured override: no commute, just a get-ready time
-    # (drives the prep ping and the wake alarm).  An explicit location override
-    # means the user does travel, so it falls through to normal planning.
-    if event.virtual and raw_location == (event.location_raw or ""):
+    # Step 1: decide the destination.  Precedence: configured override, then
+    # the user's clarification decision, then the calendar itself.
+    remote: bool
+    if override_location is not None:
+        raw_location = override_location
+        # Baseline semantics: a configured override is an explicit physical
+        # destination and is always routed, whatever its text looks like.
+        remote = False
+    else:
+        rule = clarification.lookup(store, event)
+        if rule is not None:
+            if rule.destination is None:
+                raw_location = event.location_raw or ""
+                remote = True
+            else:
+                raw_location = rule.destination
+                remote = False
+        else:
+            raw_location = event.location_raw or ""
+            # Automatic remote labels never override a named venue/zone.
+            remote = calendar_virtual and not _names_known_place(
+                raw_location, venues, ha_zones,
+            )
+
+    # Retain the named destination without overwriting the calendar's raw value.
+    update: dict[str, object] = {"location_effective": raw_location, "virtual": remote}
+    # A stored resolution belongs to the previous destination; drop it when
+    # the event is now remote or its destination changed so error plans
+    # never display a stale place.
+    if remote or raw_location != previous_effective:
+        update["location_resolved"] = None
+    event = event.model_copy(update=update)
+
+    # Remote: no commute, just a get-ready time (drives the prep ping and the
+    # wake alarm).  Explicit physical destinations fall through to routing.
+    if remote:
         prep_at = datetime.fromtimestamp(
             event.start.timestamp() - config.prep.virtual_prep_minutes * 60,
             tz=event.start.tzinfo,

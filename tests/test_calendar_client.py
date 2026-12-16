@@ -454,6 +454,15 @@ def test_fetch_events_flags_virtual_only(
          "hangoutLink": "https://meet.google.com/abc-defg-hij", **times},
         {"id": "url-location", "summary": "Call",
          "location": "https://zoom.us/j/123456", **times},
+        {"id": "teams-virtual", "summary": "Call",
+         "location": "Microsoft Teams (virtual)", **times},
+        {"id": "teams-meeting", "summary": "Call",
+         "location": "Microsoft Teams Meeting", **times},
+        {"id": "phone-call", "summary": "Call", "location": "Phone call", **times},
+        {"id": "teams-hybrid", "summary": "Hybrid",
+         "location": "Microsoft Teams Meeting; 200 Example St, New York, NY 10001", **times},
+        {"id": "platform-in-venue-name", "summary": "Recording",
+         "location": "Zoom Recording Studio", **times},
         {"id": "hybrid", "summary": "Hybrid", "location": "1 Main St, Brooklyn, NY",
          "hangoutLink": "https://meet.google.com/xyz", **times},
         {"id": "no-location", "summary": "Plain", **times},
@@ -470,6 +479,11 @@ def test_fetch_events_flags_virtual_only(
     assert {e.id: e.virtual for e in events} == {
         "meet-only": True,
         "url-location": True,
+        "teams-virtual": True,
+        "teams-meeting": True,
+        "phone-call": True,
+        "teams-hybrid": False,
+        "platform-in-venue-name": False,
         "hybrid": False,
         "no-location": False,
     }
@@ -518,6 +532,7 @@ def test_fetch_events_maps_all_fields(
     items = [
         {
             "id": "event-1",
+            "recurringEventId": "class-series",
             "status": "confirmed",
             "summary": "Example Class",
             "location": "200 Example St, New York, NY 10001",
@@ -540,6 +555,7 @@ def test_fetch_events_maps_all_fields(
     assert len(events) == 1
     event = events[0]
     assert event.id == "event-1"
+    assert event.recurring_event_id == "class-series"
     assert event.calendar_id == "theatre-calendar@example.com"
     assert event.calendar_name == "Theatre"
     assert event.title == "Example Class"
@@ -761,6 +777,7 @@ def test_fetch_events_location_raw_optional(
 
     assert len(events) == 1
     assert events[0].location_raw is None
+    assert events[0].recurring_event_id is None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

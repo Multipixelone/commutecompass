@@ -19,14 +19,17 @@ days stay correct; wall-clock values are rendered in America/New_York.
 
 from __future__ import annotations
 
+import json
 import logging
-import shutil
+import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 from commutecompass.alarm_contract import (
     MANUAL_SNOOZE_SECONDS,
@@ -58,17 +61,36 @@ class AlarmConfigError(AlarmError):
     """Alarm misconfigured (HA not set up, malformed script id, …)."""
 
 
-class _IncompletePlanningError(AlarmError):
-    """Incomplete plan with a privacy-safe failure reason."""
+def _safe_plan_error(plan_error: str | None) -> str:
+    # Only fixed reasons may enter warnings; never expose raw plan errors.
+    return "missing_prep_at" if plan_error is None else {
+        "location_unresolved": "location_unresolved",
+        "no_route": "no_route",
+        "too_imminent": "too_imminent",
+    }.get(plan_error, "unknown_plan_error")
 
-    def __init__(self, plan_error: str | None) -> None:
-        # Only fixed reasons may enter warnings; never expose raw plan errors.
-        self.reason = "missing_prep_at" if plan_error is None else {
-            "location_unresolved": "location_unresolved",
-            "no_route": "no_route",
-            "too_imminent": "too_imminent",
-        }.get(plan_error, "unknown_plan_error")
-        super().__init__(self.reason)
+
+class _IncompletePlanningError(AlarmError):
+    """All blockers for one logical day, not just the first event in the feed."""
+
+    def __init__(self, plans: list[Plan]) -> None:
+        self.reasons = tuple(dict.fromkeys(_safe_plan_error(p.error) for p in plans))
+        self.location_blockers = frozenset(
+            _occurrence_key(p) for p in plans if p.error == "location_unresolved"
+        )
+        super().__init__(", ".join(self.reasons))
+
+
+class _DegradedComputationError(AlarmError):
+    def __init__(self, warning: str, location_blockers: frozenset[str]) -> None:
+        super().__init__(warning)
+        self.location_blockers = location_blockers
+
+
+def _occurrence_key(plan: Plan) -> str:
+    event = plan.event
+    identity = (event.calendar_id, event.id, event.start.astimezone(UTC).isoformat())
+    return sha256(json.dumps(identity).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -92,6 +114,13 @@ class WakeResult:
     # Preserve provenance through retention: fallback is never a calendar conflict.
     deadline_source: Literal["calendar", "fallback", "manual"] | None = None
     manual_snoozes: int | None = None
+    # Empty for all warning types other than pure unresolved-location planning.
+    _location_blockers: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+
+    @property
+    def has_only_location_blockers(self) -> bool:
+        """True when no other cause contributed to the degraded result."""
+        return bool(self._location_blockers)
 
 
 def manual_first_alarm(manual: ManualWake, config: Config) -> datetime:
@@ -200,6 +229,7 @@ def wake_for_day(
     lead = timedelta(minutes=config.alarm.wake_lead_minutes)
     now_utc = now.astimezone(UTC) if now is not None else None
     day_end, _ = logical_day_bounds_nyc(day_start + timedelta(hours=36))
+    blockers: list[Plan] = []
     for p in plans:
         if not (day_start.astimezone(UTC) <= p.event.start.astimezone(UTC)
                 < day_end.astimezone(UTC)):
@@ -218,7 +248,8 @@ def wake_for_day(
             elif now_utc is not None and p.event.start.astimezone(UTC) <= now_utc:
                 prep = p.event.start  # Historical uncertainty cannot cap a future nap.
             else:
-                raise _IncompletePlanningError(p.error)
+                blockers.append(p)
+                continue
         assert prep is not None
         # Absolute arithmetic: same-zone datetime subtraction is wall-clock.
         candidate = _first_alarm(p, config) if p.error is None else None
@@ -233,6 +264,8 @@ def wake_for_day(
             candidate_key, selected_key = candidate, wake
         if candidate_key.astimezone(UTC) < selected_key.astimezone(UTC):
             wake, first, selected_deadline = candidate, p, deadline
+    if blockers:
+        raise _IncompletePlanningError(blockers)
     return wake, first
 
 
@@ -252,29 +285,36 @@ def _compute_wake(
     """
     now_utc = now.astimezone(UTC)
     today_start, _ = logical_day_bounds_nyc(now)
-    warning: str | None = None
+    warnings: list[str] = []
+    other_failure = False
+    location_blockers: set[str] = set()
     conflicts: dict[datetime, str] = {}
 
     def fetch(day: datetime) -> list[Plan]:
-        nonlocal warning
+        nonlocal other_failure
         try:
             end, _ = logical_day_bounds_nyc(day + timedelta(hours=36))
             return [p for p in plans_for_day(day) if
                     day.astimezone(UTC) <= p.event.start.astimezone(UTC) < end.astimezone(UTC)]
         except Exception as exc:  # noqa: BLE001 — planner failure must enter safety recovery
-            warning = f"Alarm planning failed ({type(exc).__name__}); degraded computation"
+            warnings.append(f"Alarm planning failed ({type(exc).__name__}); degraded computation")
+            other_failure = True
             return []
 
     def select(day: datetime, plans: list[Plan]) -> tuple[datetime, Plan | None]:
-        nonlocal warning
+        nonlocal other_failure
         try:
             wake, plan = wake_for_day(day, plans, config, now=now)
         except _IncompletePlanningError as exc:
-            warning = f"Alarm planning incomplete; degraded computation (cause={exc.reason})"
+            for reason in exc.reasons:
+                warnings.append(f"Alarm planning incomplete; degraded computation (cause={reason})")
+                other_failure |= reason != "location_unresolved"
+            location_blockers.update(exc.location_blockers)
             wake, _ = _fallback_window(day, config)
             plan = None
         except AlarmError:
-            warning = "Alarm planning incomplete; degraded computation"
+            warnings.append("Alarm planning incomplete; degraded computation")
+            other_failure = True
             wake, _ = _fallback_window(day, config)
             plan = None
         if manual is not None and manual.deadline_at.astimezone(UTC) > now_utc:
@@ -349,9 +389,12 @@ def _compute_wake(
         and logical_day_bounds_nyc(manual.deadline_at)[0] == day_start) else None
     is_manual = bound_manual is not None and plan is None
     if bound_manual is not None and day_start in conflicts:
-        warning = "; ".join(filter(None, (warning, conflicts[day_start])))
+        warnings.append(conflicts[day_start])
+        other_failure = True
+    warning = "; ".join(dict.fromkeys(warnings)) or None
+    blockers = frozenset(location_blockers) if not other_failure else frozenset()
     if warning and bound_manual is None:
-        raise AlarmError(warning)
+        raise _DegradedComputationError(warning, blockers)
     if is_manual and bound_manual is not None:
         deadline = bound_manual.deadline_at
         deadline_source = "manual"
@@ -367,6 +410,7 @@ def _compute_wake(
         manual_deadline_at=bound_manual.deadline_at if bound_manual else None,
         deadline_source=deadline_source,
         manual_snoozes=bound_manual.manual_snoozes if is_manual and bound_manual else None,
+        _location_blockers=blockers,
     )
 
 
@@ -464,7 +508,7 @@ def compute_wake(
     Failure never clears a valid future alarm. This function performs reads only;
     publication owns warnings and persistence of successful HA writes.
     """
-    def prefer_retained(warning: str) -> WakeResult | None:
+    def prefer_retained(warning: str, blockers: frozenset[str]) -> WakeResult | None:
         retained = _retained(config, now, manual)
         if retained is None:
             return None
@@ -479,19 +523,22 @@ def compute_wake(
                     return None
                 retained = replace(retained, manual_deadline_at=manual.deadline_at)
                 warning += "; manual conflicts with an earlier retained calendar deadline"
-        return replace(retained, warning=warning + "; retaining last future wake")
+                blockers = frozenset()  # The manual conflict must still be reported.
+        return replace(retained, warning=warning + "; retaining last future wake",
+                       _location_blockers=blockers)
 
     try:
         result = _compute_wake(config, now, plans_for_day, manual)
         if result.warning and "degraded computation" in result.warning:
-            retained = prefer_retained(result.warning)
+            retained = prefer_retained(result.warning, result._location_blockers)
             if retained is not None:
                 return retained
         return result
     except Exception as exc:  # noqa: BLE001 — safety boundary for arbitrary planning failures
         warning = (str(exc) if isinstance(exc, AlarmError) else
                    f"Alarm computation failed ({type(exc).__name__})")
-        retained = prefer_retained(warning)
+        blockers = exc.location_blockers if isinstance(exc, _DegradedComputationError) else frozenset()
+        retained = prefer_retained(warning, blockers)
         if retained is not None:
             return retained
         today, _ = logical_day_bounds_nyc(now)
@@ -505,12 +552,14 @@ def compute_wake(
                 deadline_at=manual.deadline_at, manual_deadline_at=manual.deadline_at,
                 deadline_source="manual", manual_snoozes=manual.manual_snoozes,
                 warning=warning + "; publishing usable manual deadline",
+                _location_blockers=blockers,
             )
         wake, deadline = _fallback_window(tomorrow, config)
         return WakeResult(
             wake, tomorrow.date(), "fallback", deadline_at=deadline,
             deadline_source="fallback" if deadline is not None else None,
             warning=warning + "; using next logical day's configured fallback",
+            _location_blockers=blockers,
         )
 
 
@@ -576,7 +625,8 @@ def _retain_live_on_upgrade(
                           deadline_source="manual" if count is not None else None,
                           manual_deadline_at=(manual.deadline_at
                                               if count is not None and manual else None),
-                          warning=result.warning + "; retaining future live HA wake")
+                          warning=result.warning + "; retaining future live HA wake",
+                          _location_blockers=result._location_blockers)
     except Exception:  # noqa: BLE001 — optional bootstrap recovery fails open to safe fallback
         logger.warning("Could not read a valid future live HA alarm")
         return result
@@ -609,9 +659,15 @@ def _default_provider(
     config: Config,
     planned: Mapping[date, list[Plan]],
     store: Store | None,
-    now: datetime,
+    *,
+    discover: bool,
+    clock: Callable[[], datetime],
 ) -> PlansProvider:
-    """Plans provider: explicit ``planned`` → stored plans (once morning ran) → fresh plan."""
+    """Use explicit snapshots or fetch missing days from the calendar."""
+
+    from commutecompass.clarification_delivery import observe_window
+    from commutecompass.jobs.tomorrow import plan_window
+    from commutecompass.store import Store
 
     def provider(day_start: datetime) -> list[Plan]:
         key = to_nyc(day_start).date()
@@ -621,11 +677,15 @@ def _default_provider(
         # Stored morning plans are not a complete calendar snapshot (new events
         # may have arrived). Fetch both days even after today's fallback so HA's
         # nap cap cannot silently lose an afternoon prep.
-        from commutecompass.jobs.tomorrow import plan_window
-
+        fetched_at = clock()
         plans = plan_window(config, day_start, day_end)
         if plans is None:
             raise AlarmError(f"calendar fetch failed for {key}")
+        if discover:
+            observe_window(
+                store or Store(config.paths.db_path), plans, day_start, day_end, fetched_at,
+                initialize_empty=True,
+            )
         return plans
 
     return provider
@@ -755,6 +815,79 @@ def publish_v1(
     )
 
 
+_WARNING_RETRY_SECONDS = 60
+_WARNING_MAX_ATTEMPTS = 3
+
+
+def _warning_outcome(result: WakeResult) -> str:
+    """Compare effective HA timing, not a change from fallback to retaining it."""
+    return json.dumps([
+        result.day.isoformat(),
+        *[at.astimezone(UTC).isoformat() if at is not None else None for at in (
+            result.wake_at, result.deadline_at, result.next_prep_at, result.manual_deadline_at,
+        )],
+        result.manual_snoozes,
+    ])
+
+
+def _claim_location_warning(store: Store, result: WakeResult, now: datetime) -> str | None:
+    """Lease one attempt, atomically superseding an incident on material change."""
+    observed_at = now.timestamp()
+    outcome = _warning_outcome(result)
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS alarm_location_warning (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                observed_at REAL NOT NULL,
+                outcome TEXT,
+                blockers TEXT NOT NULL,
+                attempts INTEGER NOT NULL,
+                retry_at REAL NOT NULL,
+                token TEXT,
+                delivered INTEGER NOT NULL
+            )
+        """)
+        row = conn.execute("""
+            SELECT observed_at, outcome, blockers, attempts, retry_at, delivered
+            FROM alarm_location_warning WHERE id = 1
+        """).fetchone()
+        if row is not None and row[0] > observed_at:
+            return None  # A more recent calculation already moved the incident forward.
+        if not result._location_blockers:
+            # A successful healthy publish resets silently. Keep its watermark so a
+            # slow calculation from before recovery cannot recreate the old incident.
+            conn.execute("""
+                INSERT OR REPLACE INTO alarm_location_warning
+                VALUES (1, ?, NULL, '[]', 0, 0, NULL, 0)
+            """, (observed_at,))
+            return None
+
+        seen: set[str] = set(json.loads(row[2])) if row is not None else set()
+        attempts = 1
+        if row is not None and row[1] == outcome and result._location_blockers <= seen:
+            if row[5] or row[3] >= _WARNING_MAX_ATTEMPTS or row[4] > observed_at:
+                conn.execute("UPDATE alarm_location_warning SET observed_at = ? WHERE id = 1",
+                             (observed_at,))
+                return None
+            attempts = int(row[3]) + 1
+
+        token = uuid4().hex
+        conn.execute("""
+            INSERT OR REPLACE INTO alarm_location_warning
+            VALUES (1, ?, ?, ?, ?, ?, ?, 0)
+        """, (observed_at, outcome, json.dumps(sorted(seen | result._location_blockers)),
+              attempts, observed_at + _WARNING_RETRY_SECONDS, token))
+        return token
+
+
+def _finish_location_warning(store: Store, token: str, delivered: bool) -> None:
+    with store._connect() as conn:
+        conn.execute("""
+            UPDATE alarm_location_warning SET token = NULL, delivered = ? WHERE token = ?
+        """, (int(delivered), token))
+
+
 def publish(
     config: Config,
     *,
@@ -763,6 +896,7 @@ def publish(
     store: Store | None = None,
     dry_run: bool = False,
     plans_for_day: PlansProvider | None = None,
+    stdout_relay: bool = True,
 ) -> tuple[WakeResult, bool]:
     """Compute the wake and POST it to ``[alarm].publish_script``.
 
@@ -771,8 +905,13 @@ def publish(
     via :func:`publish_v1` (never the legacy script), and an unconfirmed
     commit raises :class:`AlarmError` instead of returning False.  Raises :class:`AlarmConfigError` when HA is not configured (not
     on dry-run) and :class:`AlarmError` when planning fails.
+
+    Set ``stdout_relay=False`` when stdout is not connected to a notification
+    relay. Pure location warnings then do not consume a delivery attempt;
+    safety logs, other warnings, and direct Telegram delivery are unaffected.
     """
     from commutecompass.ha_client import call_service
+    from commutecompass.store import Store
 
     _now = now or now_nyc()
     if not dry_run:
@@ -783,42 +922,31 @@ def publish(
         )
     from commutecompass.alarm_state import bind_manual, load_manual, save_last_publish
 
-    try:
-        manual = load_manual(config, _now, dry_run=dry_run)
-    except Exception:
-        manual = None
-        logger.exception("Could not load manual alarm state; using computation safety")
-        def state_failed(day: datetime) -> list[Plan]:
-            raise AlarmError("Alarm state unavailable")
-        plans_for_day = state_failed
     scratch: TemporaryDirectory[str] | None = None
+    state_config = config
+    manual = None
     try:
-        provider_config = config
-        if dry_run and plans_for_day is None:
-            # Never initialize/migrate the live DB or refresh the live OAuth token.
+        if dry_run:
+            from commutecompass.jobs.tomorrow import preview_config
+
+            # Even SQLite read-only opens can create a live WAL sidecar.
             scratch = TemporaryDirectory(prefix="alarm-dry-run-")
-            root = Path(scratch.name)
-            db = Path(config.paths.db_path)
-            if db.exists():
-                # Copy SQLite sidecars too; opening even mode=ro on a live WAL
-                # database can create/update its shared-memory file.
-                for suffix in ("", "-wal", "-shm"):
-                    source = Path(str(db) + suffix)
-                    if source.exists():
-                        shutil.copyfile(source, root / ("state.db" + suffix))
-            token_path = Path(config.paths.oauth_token_path)
-            if token_path.exists():
-                shutil.copyfile(token_path, root / "oauth.json")
-            provider_config = config.model_copy(update={"paths": config.paths.model_copy(update={
-                "db_path": str(root / "state.db"),
-                "oauth_token_path": str(root / "oauth.json"),
-            })})
-        provider = plans_for_day or _default_provider(provider_config, planned or {}, store, _now)
-        result = compute_wake(config, _now, provider, manual)
+            state_config = preview_config(config, Path(scratch.name))
+        try:
+            manual = load_manual(state_config, _now, dry_run=dry_run)
+        except Exception:
+            logger.exception("Could not load manual alarm state; using computation safety")
+            def state_failed(day: datetime) -> list[Plan]:
+                raise AlarmError("Alarm state unavailable")
+            plans_for_day = state_failed
+        provider = plans_for_day or _default_provider(
+            state_config, planned or {}, store, discover=not dry_run, clock=now_nyc,
+        )
+        result = compute_wake(state_config, _now, provider, manual)
     except Exception:  # noqa: BLE001 — setup errors require the same safe publication path
         def setup_failed(day: datetime) -> list[Plan]:
             raise AlarmError("Alarm provider setup failed")
-        result = compute_wake(config, _now, setup_failed, manual)
+        result = compute_wake(state_config, _now, setup_failed, manual)
     finally:
         if scratch is not None:
             scratch.cleanup()
@@ -835,19 +963,49 @@ def publish(
                             expected_manual=manual)
         except Exception:
             logger.exception("Could not persist successful alarm publication")
+        if result.warning is None:
+            try:
+                _claim_location_warning(store or Store(config.paths.db_path), result, _now)
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                logger.warning("Could not reset location alarm warning (%s)", type(exc).__name__)
 
     if result.warning:
         logger.warning("ALARM SAFETY: %s", result.warning)
 
     def notify_warning() -> None:
-        if result.warning:
-            from commutecompass.format import _sanitize_text, escape_md
-            from commutecompass.notify import build_notifier
+        if result.warning is None:
+            return
+        if result.has_only_location_blockers and config.notify.mode == "stdout" and not stdout_relay:
+            # Journal-only stdout must not consume a location warning delivery attempt.
+            return
+        from commutecompass.format import _sanitize_text, escape_md
+        from commutecompass.notify import build_notifier
 
+        warning_store = store or Store(config.paths.db_path)
+        warning_token = None
+        if result.has_only_location_blockers:
             try:
-                build_notifier(config).send(escape_md(_sanitize_text("Alarm warning: " + result.warning)))
-            except Exception:
-                logger.exception("Alarm warning delivery failed")
+                warning_token = _claim_location_warning(warning_store, result, _now)
+                if warning_token is None:
+                    return
+            except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+                # A broken ledger must not prevent an important safety warning.
+                logger.warning("Could not claim location alarm warning (%s)", type(exc).__name__)
+
+        delivered = False
+        try:
+            message = escape_md(_sanitize_text("Alarm warning: " + result.warning, max_len=800))
+            delivered = build_notifier(config).send(message)
+            if not delivered:
+                logger.warning("Alarm warning delivery failed")
+        except Exception as exc:  # noqa: BLE001 — notifier failures must not override the HA result
+            logger.warning("Alarm warning delivery failed (%s)", type(exc).__name__)
+        finally:
+            if warning_token is not None:
+                try:
+                    _finish_location_warning(warning_store, warning_token, delivered)
+                except sqlite3.Error as exc:
+                    logger.warning("Could not finish location alarm warning (%s)", type(exc).__name__)
     logger.info(
         "alarm: wake_at=%s (%s) next_prep_at=%s deadline_at=%s computed_at=%s day=%s",
         result.wake_at.isoformat(),
@@ -889,9 +1047,13 @@ def publish_safe(
     store: Store | None = None,
     planned: Mapping[date, list[Plan]] | None = None,
     now: datetime | None = None,
+    stdout_relay: bool = True,
 ) -> None:
     """:func:`publish` for background callers (poll/tomorrow): never raises."""
     try:
-        publish(config, store=store, planned=planned, now=now)
+        if stdout_relay:
+            publish(config, store=store, planned=planned, now=now)
+        else:
+            publish(config, store=store, planned=planned, now=now, stdout_relay=False)
     except Exception as exc:  # noqa: BLE001 — alarm must never break a job
         logger.warning("alarm publish failed: %s", exc)

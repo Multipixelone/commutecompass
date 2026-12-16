@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+import unicodedata
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -34,24 +35,66 @@ class CalendarFetchError(Exception):
 
 _URL_RE = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
 
+# Whole-label remote locations ("Microsoft Teams Meeting", "Zoom", "Phone
+# call", "Online").  Matched against the *entire* normalized part, never as a
+# substring, so hybrids ("Teams; 200 Example St") and venue names that merely
+# mention a platform stay physical.
+_REMOTE_PLATFORM = (
+    r"(?:microsoft teams|ms teams|teams|zoom|google meet|meet|google hangouts|hangouts"
+    r"|cisco webex|webex|skype|facetime|whatsapp)"
+)
+_REMOTE_GENERIC = (
+    r"(?:phone|telephone|phone call|conference call|video call"
+    r"|online|virtual|remote)"
+)
+_REMOTE_SUFFIX = r"(?:meeting|call|video call|conference|virtual|online|only|link)"
+_REMOTE_LABEL_RE = re.compile(
+    rf"^(?:join )?(?:{_REMOTE_PLATFORM}|{_REMOTE_GENERIC})(?: {_REMOTE_SUFFIX})*$"
+)
+
+
+def _normalize_label(part: str) -> str:
+    """Casefold, drop punctuation and collapse whitespace for label matching."""
+    text = unicodedata.normalize("NFKC", part).casefold()
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
+def is_remote_label(part: str) -> bool:
+    """True if ``part`` is, in its entirety, a remote-meeting label or join URL."""
+    stripped = part.strip()
+    if not stripped:
+        return False
+    if _URL_RE.match(stripped):
+        return True
+    normalized = _normalize_label(stripped)
+    return bool(normalized) and _REMOTE_LABEL_RE.match(normalized) is not None
+
 
 def _is_virtual_only(item: dict[str, Any]) -> bool:
-    """True if an event is a video call with no physical location.
+    """True if an event is a remote call with no physical location.
 
     Google Meet attachments arrive as ``hangoutLink``/``conferenceData`` while
-    ``location`` stays empty; other providers often paste the join URL into
-    ``location``.  Either way there is nowhere to travel to (the event is still
-    planned, with a get-ready time but no commute).  An event with a
-    real (non-URL) location is kept even if it also has a call attached.
+    ``location`` stays empty; other providers paste the join URL or a label
+    such as "Microsoft Teams Meeting" into ``location``.  Either way there is
+    nowhere to travel to (the event is still planned, with a get-ready time
+    but no commute).  Every separated part of the location must be a URL or
+    a whole remote label; any other part (a street address, a room) keeps the
+    event physical even if it also has a call attached.
     """
     location = (item.get("location") or "").strip()
-    location_is_url = bool(location) and all(
-        _URL_RE.match(part.strip()) for part in re.split(r"[,;\n]", location) if part.strip()
-    )
-    if location and not location_is_url:
+    parts = [part for part in re.split(r"[,;\n|]", location) if part.strip()]
+    location_is_remote = bool(parts) and all(is_remote_label(part) for part in parts)
+    if location and not location_is_remote:
         return False
     has_conference = bool(item.get("hangoutLink") or item.get("conferenceData"))
-    return location_is_url or has_conference
+    return location_is_remote or has_conference
+
+
+def _recurring_id(item: dict[str, Any]) -> str | None:
+    """Return Google's ``recurringEventId`` when it is a non-empty string."""
+    value = item.get("recurringEventId")
+    return value if isinstance(value, str) and value.strip() else None
 
 
 
@@ -233,6 +276,7 @@ class CalendarClient:
                             location_resolved=None,
                             mode_override=None,
                             virtual=_is_virtual_only(item),
+                            recurring_event_id=_recurring_id(item),
                         )
                     except (KeyError, ValueError, TypeError, AttributeError):
                         # Never include payloads or exception text: they may contain

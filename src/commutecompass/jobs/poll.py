@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, timedelta
 from typing import TYPE_CHECKING
 
+from commutecompass.clarification_delivery import deliver_one
 from commutecompass.config import Config
 from commutecompass.models import Alert, CurrentLocation, PingEntry, Plan, ZoneInfo
 from commutecompass.timeutil import is_within_quiet_hours, now_nyc
@@ -556,6 +557,11 @@ def run(
             from commutecompass.alarm import publish_safe
 
             publish_safe(config, store=_store, now=publish_now)
+
+    # Lower priority than due pings and alarm refresh; never claim in quiet hours.
+    prompt_now = _now_fn()
+    if not quiet_at(prompt_now):
+        deliver_one(_store, _notifier, prompt_now, _now_fn)
 
     # ── Phase 6: heartbeat ────────────────────────────────────────────────────
     # Record that poll completed, and ping the external dead-man's-switch (if

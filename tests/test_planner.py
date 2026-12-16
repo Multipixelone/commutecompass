@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from commutecompass import clarification
 from commutecompass.config import (
     CalendarSpec,
     Config,
@@ -27,9 +29,11 @@ from commutecompass.models import (
     CurrentLocation,
     Event,
     GtfsProvenance,
+    Plan,
     ResolvedLocation,
     Route,
     TransitLeg,
+    ZoneInfo,
 )
 from commutecompass.planner import (
     effective_origin,
@@ -39,8 +43,9 @@ from commutecompass.planner import (
 )
 from commutecompass.realtime import RealtimeDelay
 from commutecompass.routing import _parse_route, route_timing
+from commutecompass.store import Store
 from commutecompass.timeutil import NYC_TZ
-from commutecompass.venues import VenueRegistry
+from commutecompass.venues import VenueEntry, VenueRegistry
 from commutecompass.weather import WeatherBuffer
 
 # ── Fixtures ────────────────────────────────────────────────────────────────────
@@ -159,6 +164,26 @@ def mock_route(nyc_now: datetime) -> Route:
         total_duration_seconds=3300,  # 55 minutes
         transfers=0,
     )
+
+
+@pytest.fixture
+def empty_store(tmp_db_path: Path) -> Store:
+    store = Store(tmp_db_path)
+    store.init_schema()
+    return store
+
+
+@pytest.fixture(autouse=True)
+def no_rules_for_mock_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Old routing doubles have no SQLite backing; real stores still use lookup."""
+    real_lookup = clarification.lookup
+
+    def lookup(store: Store, event: Event) -> clarification.Rule | None:
+        if isinstance(store, MagicMock):
+            return None
+        return real_lookup(store, event)
+
+    monkeypatch.setattr(clarification, "lookup", lookup)
 
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
@@ -425,19 +450,18 @@ def test_plan_event_location_unresolved(
     assert result.prep_at is None
 
 
+@pytest.mark.parametrize("raw_location", [None, "Microsoft Teams Meeting"])
 def test_virtual_event_gets_prep_without_commute(
     event: Event,
     config: Config,
+    empty_store: Store,
+    raw_location: str | None,
 ) -> None:
-    """Video-call events skip resolution and get prep_at = start - virtual lead."""
-    vevent = event.model_copy(update={"location_raw": None, "virtual": True})
+    """Calendar remote events skip resolution and keep the remote prep time."""
+    vevent = event.model_copy(update={"location_raw": raw_location, "virtual": True})
     with patch("commutecompass.resolver.resolve") as mock_resolve:
         result = plan_event(
-            vevent,
-            config,
-            MagicMock(spec=VenueRegistry),
-            MagicMock(),
-            MagicMock(spec=OpencodeGoClient),
+            vevent, config, VenueRegistry([]), empty_store, MagicMock(spec=OpencodeGoClient),
         )
     mock_resolve.assert_not_called()
     assert result.error is None
@@ -446,6 +470,113 @@ def test_virtual_event_gets_prep_without_commute(
     assert result.prep_at == vevent.start - timedelta(
         minutes=config.prep.virtual_prep_minutes
     )
+
+
+def test_physical_override_routes_even_when_alias_looks_remote(
+    event: Event,
+    config: Config,
+    resolved_location: ResolvedLocation,
+    mock_route: Route,
+    nyc_now: datetime,
+    empty_store: Store,
+) -> None:
+    event.location_raw = "Phone call"
+    event.virtual = True
+    config.location_overrides = [LocationOverride(calendar_id=event.calendar_id, location="Zoom")]
+    venues = VenueRegistry([VenueEntry(aliases=["Zoom"], resolves_to=resolved_location)])
+    with (
+        patch("commutecompass.routing.plan_route", return_value=mock_route) as route,
+        patch("commutecompass.planner.now_nyc", return_value=nyc_now),
+    ):
+        plan = plan_event(event, config, venues, empty_store, MagicMock(spec=OpencodeGoClient))
+
+    assert plan.error is None
+    assert plan.leave_at is not None
+    assert plan.event.virtual is False
+    assert plan.event.calendar_virtual is True
+    assert plan.event.location_raw == "Phone call"
+    assert plan.event.location_effective == "Zoom"
+    assert route.call_args.kwargs["destination"] == resolved_location
+
+
+@pytest.mark.parametrize("kind", ["venue", "zone"])
+def test_named_place_keeps_commute_for_calendar_remote_label(
+    event: Event,
+    config: Config,
+    resolved_location: ResolvedLocation,
+    mock_route: Route,
+    nyc_now: datetime,
+    empty_store: Store,
+    kind: str,
+) -> None:
+    raw = "Online"
+    event.location_raw = raw
+    event.virtual = True
+    venues = VenueRegistry([])
+    zones = None
+    if kind == "venue":
+        venues = VenueRegistry([VenueEntry(aliases=[raw], resolves_to=resolved_location)])
+        expected_destination = resolved_location
+    else:
+        zone = ZoneInfo(name=raw, lat=40.7128, lon=-74.006)
+        zones = {"online": zone}
+        expected_destination = ResolvedLocation(
+            kind="address", value=zone.name, lat=zone.lat, lon=zone.lon, source="ha_zone",
+        )
+    llm = MagicMock(spec=OpencodeGoClient)
+    with (
+        patch("commutecompass.routing.plan_route", return_value=mock_route) as route,
+        patch("commutecompass.planner.now_nyc", return_value=nyc_now),
+    ):
+        plan = plan_event(event, config, venues, empty_store, llm, ha_zones=zones)
+
+    assert plan.error is None
+    assert plan.event.virtual is False
+    assert plan.leave_at is not None
+    assert route.call_args.kwargs["destination"] == expected_destination
+    llm.resolve_location.assert_not_called()
+
+
+def test_forgetting_remote_rule_restores_calendar_commute_from_stored_event(
+    event: Event,
+    config: Config,
+    resolved_location: ResolvedLocation,
+    mock_route: Route,
+    nyc_now: datetime,
+    empty_store: Store,
+) -> None:
+    day_start = nyc_now.replace(hour=2)
+    clarification.observe(
+        empty_store, [Plan(event=event, error="location_unresolved")],
+        day_start, day_start + timedelta(days=1), nyc_now,
+    )
+    (question,) = clarification.questions(empty_store, nyc_now)
+    rule = clarification.answer(empty_store, question.code, event, "once", None, nyc_now)
+
+    assert event.location_raw is not None
+    venues = VenueRegistry([VenueEntry(aliases=[event.location_raw], resolves_to=resolved_location)])
+    llm = MagicMock(spec=OpencodeGoClient)
+    with (
+        patch("commutecompass.routing.plan_route", return_value=mock_route) as route,
+        patch("commutecompass.planner.now_nyc", return_value=nyc_now),
+    ):
+        remote = plan_event(event, config, venues, empty_store, llm)
+        assert remote.event.virtual is True
+        assert remote.prep_at is not None
+        assert remote.leave_at is None
+        route.assert_not_called()
+
+        empty_store.upsert_plan(remote)
+        stored = empty_store.get_plan(event.id)
+        assert stored is not None
+        clarification.forget_rule(empty_store, rule.id, rule.revision, nyc_now)
+        restored = plan_event(stored.event, config, venues, empty_store, llm)
+
+    assert restored.error is None
+    assert restored.event.virtual is False
+    assert restored.event.location_raw == event.location_raw
+    assert restored.leave_at is not None
+    assert route.call_args.kwargs["destination"] == resolved_location
 
 
 def test_plan_event_too_imminent_when_leave_in_past(

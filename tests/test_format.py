@@ -1343,19 +1343,32 @@ def test_format_digest_does_not_surface_event_id() -> None:
     assert "a1b2c3d4" not in out
 
 
-def test_format_digest_virtual_event_shows_video_call_and_prep() -> None:
-    """Video-call plans render a get-ready time, not an unresolved location."""
+@pytest.mark.parametrize(
+    ("raw_location", "calendar_virtual", "label"),
+    [
+        pytest.param(None, None, "video call", id="legacy-video-call"),
+        pytest.param("Phone call", True, "Remote", id="phone-call"),
+        pytest.param(None, False, "Remote", id="clarified-remote"),
+    ],
+)
+def test_format_digest_virtual_event_shows_label_and_prep(
+    raw_location: str | None, calendar_virtual: bool | None, label: str,
+) -> None:
+    """Remote plans retain get-ready time without implying every call uses video."""
     start = datetime(2026, 11, 2, 19, 0, tzinfo=UTC)
     event = Event(
-        id="therapy", calendar_id="cal1", calendar_name="Personal",
-        title="Therapy", start=start, end=start + timedelta(hours=1),
-        location_effective="", virtual=True,
+        id="appointment", calendar_id="cal1", calendar_name="Personal",
+        title="Appointment", start=start, end=start + timedelta(hours=1),
+        location_raw=raw_location, location_effective=raw_location or "",
+        calendar_virtual=calendar_virtual, virtual=True,
     )
     plan = Plan(event=event, prep_at=start - timedelta(minutes=15))
 
     out = format_digest([plan], [])
-    assert "video call" in out
-    assert "Get ready:" in out
+    assert label in out
+    if label == "Remote":
+        assert "video call" not in out
+    assert "Get ready: 6:45 PM" in out
     assert "unknown location" not in out
     assert "Could not figure out" not in out
 

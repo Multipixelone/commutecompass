@@ -5,19 +5,27 @@ from __future__ import annotations
 import logging
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 import click
 from pydantic import ValidationError
 
 from commutecompass.alarm_contract import MANUAL_SNOOZE_SECONDS, MAX_MANUAL_SNOOZES
 from commutecompass.config import ConfigError, format_validation_error
-from commutecompass.joblock import JobLock, LockHeld, lock_path_for
+from commutecompass.joblock import (
+    JobLock,
+    LockHeld,
+    clarification_lock,
+    lock_path_for,
+    planning_lock,
+)
 from commutecompass.models import CalendarSpec
 
 if TYPE_CHECKING:
+    from commutecompass.clarify_cli import RefreshStatus
     from commutecompass.config import Config
     from commutecompass.models import Route
     from commutecompass.store import Store
@@ -73,20 +81,28 @@ def _resolve_or_exit(selector: str, store: Store) -> str:
 
 
 def _run_with_job_lock(cfg: Config, job_name: str, fn: Callable[[], None]) -> None:
-    """Wrap a job invocation in a non-blocking flock so morning/poll cannot overlap.
-
-    If another process already holds the lock, exit ``EXIT_TRANSIENT`` so cron
-    / systemd will simply retry next cycle without producing a hard failure.
-    """
+    """Prevent overlapping invocations of the same job without blocking."""
     lock = JobLock(lock_path_for(cfg.paths.db_path, job_name), job_name=job_name)
+    with _locked(lock, job_name):
+        fn()
+
+
+@contextmanager
+def _planning(cfg: Config, *, shared: bool = True, wait: bool = False) -> Iterator[None]:
+    with _locked(planning_lock(cfg.paths.db_path, shared=shared, wait=wait), "planning"):
+        yield
+
+
+@contextmanager
+def _locked(lock: JobLock, label: str) -> Iterator[None]:
     try:
         with lock:
-            fn()
+            yield
     except LockHeld as exc:
-        click.echo(f"{job_name}: {exc}", err=True)
+        click.echo(f"{label}: {exc}", err=True)
         sys.exit(EXIT_TRANSIENT)
     except sqlite3.OperationalError as exc:
-        click.echo(f"{job_name}: database operation failed: {exc}", err=True)
+        click.echo(f"{label}: database operation failed: {exc}", err=True)
         sys.exit(EXIT_TRANSIENT)
 
 
@@ -123,6 +139,206 @@ def cli(ctx: click.Context, config: Path) -> None:
 
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config
+
+
+# ─────────── clarify ──────────────────────────────────────────────────────────
+
+
+@cli.group()
+def clarify() -> None:
+    """Review and answer calendar location questions."""
+
+
+@clarify.command(name="list")
+@click.pass_context
+def clarify_list(ctx: click.Context) -> None:
+    """List unanswered location questions and their reply codes."""
+    from commutecompass import clarification
+    from commutecompass.format import _sanitize_text
+    from commutecompass.timeutil import now_nyc, to_nyc
+
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        store = _clarification_store(cfg)
+        pending = clarification.questions(store, now_nyc())
+    if not pending:
+        click.echo("No pending location questions.")
+    for question in pending:
+        event = question.event
+        raw = _sanitize_text(event.location_raw) or "(no location)"
+        click.echo(
+            f"{question.code}  {to_nyc(event.start).isoformat()}  "
+            f"{_sanitize_text(event.title)} [{_sanitize_text(event.calendar_name)}]  {raw}"
+        )
+
+
+@clarify.command(name="answer")
+@click.argument("code")
+@click.option("--remote", is_flag=True, help="Plan prep without a commute.")
+@click.option("--at", metavar="ADDRESS", help="Plan a commute to this address or venue.")
+@click.option("--scope", type=click.Choice(["once", "series", "always"]), default="once",
+              show_default=True)
+@click.option("--confirm", is_flag=True, help="Confirm series or always scope explicitly.")
+@click.pass_context
+def clarify_answer(
+    ctx: click.Context, code: str, remote: bool, at: str | None, scope: str, confirm: bool,
+) -> None:
+    """Answer CODE for this occurrence unless a broader scope is confirmed."""
+    from commutecompass import clarification
+    from commutecompass.clarify_cli import CalendarUnavailable, recover_locked, revalidate
+    from commutecompass.timeutil import now_nyc
+
+    destination = _clarification_destination(remote, at)
+    _confirm_clarification_scope(scope, confirm)
+    cfg = _load_config(ctx.obj["config_path"])
+    with _locked(clarification_lock(cfg.paths.db_path), "clarification"):
+        try:
+            # Fail fast if a planner already holds a lease, but never keep an
+            # exclusive planner lease while fetching the current event.
+            with _planning(cfg, shared=False):
+                store = _clarification_store(cfg)
+                now = now_nyc()
+                question = clarification.question(store, code, now)
+            event = revalidate(cfg, question.event, now)
+            with _planning(cfg, shared=False):
+                now = now_nyc()
+                rule = clarification.answer(store, code, event, scope, destination, now)
+        except CalendarUnavailable as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(EXIT_TRANSIENT)
+        except ValueError:
+            _clarification_stale("Answer no longer applies. Run clarify list for current choices.")
+        click.echo(f"Answer saved: rule {rule.id} revision {rule.revision} ({rule.scope}).")
+        _clarification_refresh_status(recover_locked(cfg, store, now, stdout_relay=False))
+
+
+@clarify.group(name="rules")
+def clarify_rules() -> None:
+    """Inspect or change saved location rules."""
+
+
+@clarify_rules.command(name="list")
+@click.pass_context
+def clarify_rules_list(ctx: click.Context) -> None:
+    """List rule IDs, revisions, scope, and destinations."""
+    from commutecompass import clarification
+    from commutecompass.format import _sanitize_text
+    from commutecompass.timeutil import to_nyc
+
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        stored_rules = clarification.rules(_clarification_store(cfg))
+    if not stored_rules:
+        click.echo("No saved location rules.")
+    for rule in stored_rules:
+        event = rule.event
+        destination = "remote" if rule.destination is None else f"at {_sanitize_text(rule.destination)}"
+        raw = _sanitize_text(event.location_raw) or "(no location)"
+        click.echo(
+            f"{rule.id}  revision={rule.revision}  {rule.scope}  {destination}  "
+            f"{to_nyc(event.start).isoformat()}  {_sanitize_text(event.title)} "
+            f"[{_sanitize_text(event.calendar_name)}]  {raw}"
+        )
+
+
+@clarify_rules.command(name="edit")
+@click.argument("rule_id", metavar="ID")
+@click.option("--revision", type=click.IntRange(min=1), required=True, help="Current rule revision.")
+@click.option("--remote", is_flag=True, help="Plan prep without a commute.")
+@click.option("--at", metavar="ADDRESS", help="Plan a commute to this address or venue.")
+@click.option("--confirm", is_flag=True, help="Confirm a change to a series or always rule.")
+@click.pass_context
+def clarify_rules_edit(
+    ctx: click.Context, rule_id: str, revision: int, remote: bool, at: str | None, confirm: bool,
+) -> None:
+    """Change the destination of a rule without changing its scope."""
+    from commutecompass import clarification
+    from commutecompass.clarify_cli import recover_locked
+    from commutecompass.timeutil import now_nyc
+
+    destination = _clarification_destination(remote, at)
+    cfg = _load_config(ctx.obj["config_path"])
+    with _locked(clarification_lock(cfg.paths.db_path), "clarification"):
+        with _planning(cfg, shared=False):
+            store = _clarification_store(cfg)
+            current = next((rule for rule in clarification.rules(store) if rule.id == rule_id), None)
+            if current is None or current.revision != revision:
+                _clarification_stale("Rule not found or changed. Run clarify rules list.")
+            _confirm_clarification_scope(current.scope, confirm)
+            now = now_nyc()
+            try:
+                rule = clarification.edit_rule(store, rule_id, revision, destination, now)
+            except ValueError:
+                _clarification_stale("Could not update this revision. Run clarify rules list.")
+        click.echo(f"Rule {rule.id} updated to revision {rule.revision}.")
+        _clarification_refresh_status(recover_locked(cfg, store, now, stdout_relay=False))
+
+
+@clarify_rules.command(name="forget")
+@click.argument("rule_id", metavar="ID")
+@click.option("--revision", type=click.IntRange(min=1), required=True, help="Current rule revision.")
+@click.pass_context
+def clarify_rules_forget(ctx: click.Context, rule_id: str, revision: int) -> None:
+    """Forget the specified revision of a rule."""
+    from commutecompass import clarification
+    from commutecompass.clarify_cli import recover_locked
+    from commutecompass.timeutil import now_nyc
+
+    cfg = _load_config(ctx.obj["config_path"])
+    with _locked(clarification_lock(cfg.paths.db_path), "clarification"):
+        with _planning(cfg, shared=False):
+            store = _clarification_store(cfg)
+            now = now_nyc()
+            try:
+                clarification.forget_rule(store, rule_id, revision, now)
+            except ValueError:
+                _clarification_stale("Rule not found or changed. Run clarify rules list.")
+        click.echo("Rule forgotten.")
+        _clarification_refresh_status(recover_locked(cfg, store, now, stdout_relay=False))
+
+
+def _clarification_store(cfg: Config) -> Store:
+    from commutecompass.store import Store
+
+    store = Store(cfg.paths.db_path)
+    store.init_schema()
+    return store
+
+
+def _clarification_destination(remote: bool, at: str | None) -> str | None:
+    if remote == (at is not None) or (at is not None and not at.strip()):
+        click.echo("Error: use exactly one of --remote or --at ADDRESS.", err=True)
+        sys.exit(EXIT_USAGE)
+    return at.strip() if at is not None else None
+
+
+def _confirm_clarification_scope(scope: str, confirm: bool) -> None:
+    if scope != "once" and not confirm:
+        click.echo(f"Error: {scope} scope requires explicit --confirm.", err=True)
+        sys.exit(EXIT_USAGE)
+
+
+def _clarification_stale(message: str) -> Never:
+    click.echo(f"Error: {message}", err=True)
+    sys.exit(EXIT_NOT_FOUND)
+
+
+def _clarification_refresh_status(status: RefreshStatus) -> None:
+    from commutecompass.clarify_cli import RefreshStatus
+
+    if status is RefreshStatus.COMPLETE:
+        return
+    if status is RefreshStatus.SAFETY_WAKE:
+        message = (
+            "Plans refreshed. Home Assistant accepted a safety schedule, but other unresolved "
+            "locations prevented computing the updated wake."
+        )
+    elif status is RefreshStatus.WAKE_PENDING:
+        message = "Plans refreshed, but the updated wake was not confirmed. Wake refresh is pending."
+    else:
+        message = "Decision saved, but the plan refresh is still pending."
+    click.echo(message, err=True)
+    sys.exit(EXIT_TRANSIENT)
 
 
 # ─────────── oauth ────────────────────────────────────────────────────────────
@@ -181,7 +397,8 @@ def morning(ctx: click.Context) -> None:
 
     from commutecompass.jobs.morning import run as morning_run
 
-    _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg))
+    with _planning(cfg, wait=True):
+        _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg))
 
 
 # ─────────── poll ─────────────────────────────────────────────────────────────
@@ -196,7 +413,16 @@ def poll(ctx: click.Context) -> None:
 
     from commutecompass.jobs.poll import run as poll_run
 
-    _run_with_job_lock(cfg, "poll", lambda: poll_run(cfg))
+    with _planning(cfg, wait=True):
+        _run_with_job_lock(cfg, "poll", lambda: poll_run(cfg))
+
+    # Release the job lock and planner lease before attempting recovery. Normal
+    # dispatch runs first; if another process is recovering, skip its work.
+    from commutecompass.clarify_cli import recover
+    from commutecompass.store import Store
+    from commutecompass.timeutil import now_nyc
+
+    recover(cfg, Store(cfg.paths.db_path), now_nyc())
 
 
 # ─────────── tomorrow ────────────────────────────────────────────────────────
@@ -222,7 +448,8 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
 
     from commutecompass.jobs.tomorrow import run as tomorrow_run
 
-    chosen = tomorrow_run(cfg, dry_run=dry_run)
+    with nullcontext() if dry_run else _planning(cfg):
+        chosen = tomorrow_run(cfg, dry_run=dry_run)
     if chosen is None:
         click.echo("No plan-able commutes tomorrow — nothing pushed.")
         return
@@ -281,7 +508,8 @@ def alarm(ctx: click.Context) -> None:
 def alarm_publish(ctx: click.Context, dry_run: bool) -> None:
     """Compute the next morning wake and publish it to HA."""
     cfg = _load_config(ctx.obj["config_path"])
-    _alarm_publish_result(cfg, dry_run=dry_run)
+    with nullcontext() if dry_run else _planning(cfg):
+        _alarm_publish_result(cfg, dry_run=dry_run)
 
 
 def _alarm_publish_result(cfg: Config, *, dry_run: bool = False) -> None:
@@ -328,16 +556,6 @@ def alarm_wake(
     snoozes: int | None = None, allow_late: bool = False,
 ) -> None:
     """Set a single-use leave deadline, or clear it, and publish immediately."""
-    from datetime import date
-
-    from commutecompass.alarm_state import (
-        ManualWake,
-        clear_manual,
-        parse_manual_deadline,
-        save_manual,
-    )
-    from commutecompass.timeutil import now_nyc
-
     cfg = _load_config(ctx.obj["config_path"])
     if not cfg.alarm.window.enabled:
         click.echo("Error: alarm wake requires [alarm.window].enabled", err=True)
@@ -348,6 +566,24 @@ def alarm_wake(
         click.echo("Error: use --leave TIME [--date YYYY-MM-DD] [--force] "
                    "[--snoozes 0..12 [--allow-late]] OR --clear", err=True)
         sys.exit(EXIT_USAGE)
+    with _planning(cfg):
+        _alarm_wake_apply(cfg, leave, date_value, force, clear, snoozes, allow_late)
+
+
+def _alarm_wake_apply(
+    cfg: Config, leave: str | None, date_value: str | None, force: bool, clear: bool,
+    snoozes: int | None, allow_late: bool,
+) -> None:
+    from datetime import date
+
+    from commutecompass.alarm_state import (
+        ManualWake,
+        clear_manual,
+        parse_manual_deadline,
+        save_manual,
+    )
+    from commutecompass.timeutil import now_nyc
+
     if clear:
         clear_manual(cfg)
     else:
@@ -587,9 +823,24 @@ def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None
     not modify stored plans — useful for "what if I were leaving from
     Brooklyn?" questions in chat.
     """
-    config_path: Path = ctx.obj["config_path"]
-    cfg = _load_config(config_path)
+    if here and from_address is not None:
+        click.echo("Error: --here and --from are mutually exclusive.", err=True)
+        sys.exit(EXIT_USAGE)
 
+    cfg = _load_config(ctx.obj["config_path"])
+    if from_address is None:
+        with _planning(cfg):
+            _plan_event_cli(cfg, selector, here, from_address)
+    else:
+        from tempfile import TemporaryDirectory
+
+        from commutecompass.jobs.tomorrow import preview_config
+
+        with TemporaryDirectory(prefix="plan-preview-") as root:
+            _plan_event_cli(preview_config(cfg, Path(root)), selector, here, from_address)
+
+
+def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | None) -> None:
     from commutecompass.calendar_client import CalendarClient
     from commutecompass.geocode import geocode as _geocode
     from commutecompass.llm import OpencodeGoClient
@@ -598,10 +849,6 @@ def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None
     from commutecompass.store import Store
     from commutecompass.timeutil import logical_day_bounds_nyc, now_nyc
     from commutecompass.venues import VenueRegistry
-
-    if here and from_address is not None:
-        click.echo("Error: --here and --from are mutually exclusive.", err=True)
-        sys.exit(EXIT_USAGE)
 
     store = Store(Path(cfg.paths.db_path))
 
@@ -981,11 +1228,12 @@ def adjust(
     config_path: Path = ctx.obj["config_path"]
     cfg = _load_config(config_path)
 
-    store = Store(Path(cfg.paths.db_path))
-    event_id = _resolve_or_exit(selector, store)
-    _apply_adjust(
-        store, event_id, add_prep=add_prep, idempotency_key=idempotency_key
-    )
+    with _planning(cfg):
+        store = Store(Path(cfg.paths.db_path))
+        event_id = _resolve_or_exit(selector, store)
+        _apply_adjust(
+            store, event_id, add_prep=add_prep, idempotency_key=idempotency_key
+        )
 
 
 def _apply_adjust(
@@ -1227,19 +1475,22 @@ def snooze(
     intentionally not snoozable via chat.  Exactly one of ``--minutes`` or
     ``--skip`` must be supplied.
     """
-    from commutecompass.store import Store
-    from commutecompass.timeutil import now_nyc
-
     if (minutes is None) == (not skip):
         click.echo(
             "Error: pass exactly one of --minutes N or --skip.", err=True
         )
         sys.exit(EXIT_USAGE)
 
-    config_path: Path = ctx.obj["config_path"]
-    cfg = _load_config(config_path)
-    store = Store(Path(cfg.paths.db_path))
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        _snooze(cfg, selector, minutes, skip)
 
+
+def _snooze(cfg: Config, selector: str, minutes: int | None, skip: bool) -> None:
+    from commutecompass.store import Store
+    from commutecompass.timeutil import now_nyc
+
+    store = Store(Path(cfg.paths.db_path))
     event_id = _resolve_or_exit(selector, store)
     ping = store.get_pending_ping(event_id, kind="prep")
     if ping is None:
@@ -1293,9 +1544,6 @@ def mute(ctx: click.Context, selector: str | None, today: bool) -> None:
     mid-day replans that schedule fresh pings are covered automatically.
     A ping that has already fired stays fired; muting is forward-looking.
     """
-    from commutecompass.store import Store
-    from commutecompass.timeutil import logical_day_bounds_nyc
-
     if today and selector:
         click.echo("Error: --today and a selector are mutually exclusive.", err=True)
         sys.exit(EXIT_USAGE)
@@ -1306,10 +1554,16 @@ def mute(ctx: click.Context, selector: str | None, today: bool) -> None:
         )
         sys.exit(EXIT_USAGE)
 
-    config_path: Path = ctx.obj["config_path"]
-    cfg = _load_config(config_path)
-    store = Store(Path(cfg.paths.db_path))
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        _mute(cfg, selector, today)
 
+
+def _mute(cfg: Config, selector: str | None, today: bool) -> None:
+    from commutecompass.store import Store
+    from commutecompass.timeutil import logical_day_bounds_nyc
+
+    store = Store(Path(cfg.paths.db_path))
     if today:
         plans = store.today_plans()
         if not plans:
@@ -1344,16 +1598,15 @@ def unmute(ctx: click.Context, selector: str) -> None:
     a fresh ``poll`` or location-driven replan will schedule new ones."""
     from commutecompass.store import Store
 
-    config_path: Path = ctx.obj["config_path"]
-    cfg = _load_config(config_path)
-    store = Store(Path(cfg.paths.db_path))
-
-    event_id = _resolve_or_exit(selector, store)
-    removed = store.unmute_event(event_id)
-    if removed:
-        click.echo(f"Unmuted event {event_id}.")
-    else:
-        click.echo(f"Event {event_id} was not muted.")
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        store = Store(Path(cfg.paths.db_path))
+        event_id = _resolve_or_exit(selector, store)
+        removed = store.unmute_event(event_id)
+        if removed:
+            click.echo(f"Unmuted event {event_id}.")
+        else:
+            click.echo(f"Event {event_id} was not muted.")
 
 
 @cli.command()
@@ -1366,6 +1619,12 @@ def undo(ctx: click.Context, selector: str | None) -> None:
     the row ``undone=1``, and reschedules the prep ping accordingly.  Running
     ``undo`` again walks one more step back through the adjust history.
     """
+    cfg = _load_config(ctx.obj["config_path"])
+    with _planning(cfg):
+        _undo(cfg, selector)
+
+
+def _undo(cfg: Config, selector: str | None) -> None:
     import uuid
 
     from commutecompass.format import format_prep_ping
@@ -1373,10 +1632,7 @@ def undo(ctx: click.Context, selector: str | None) -> None:
     from commutecompass.store import Store
     from commutecompass.timeutil import now_nyc
 
-    config_path: Path = ctx.obj["config_path"]
-    cfg = _load_config(config_path)
     store = Store(Path(cfg.paths.db_path))
-
     event_id_filter: str | None = None
     if selector is not None:
         event_id_filter = _resolve_or_exit(selector, store)

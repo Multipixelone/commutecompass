@@ -98,7 +98,7 @@ def _json_serializer(obj: object) -> str:
 # ``PRAGMA user_version`` so future migrations can branch on the version the DB
 # was last initialised at, instead of probing every table with PRAGMA
 # table_info.  The existing column adds remain idempotent and run unconditionally.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Alert-specific announcement retries, independent of the route's saved delta.
 ALERT_NOTIFICATION_MAX_ATTEMPTS = 5
@@ -216,6 +216,49 @@ class Store:
                 CREATE TABLE IF NOT EXISTS job_heartbeat (
                     job TEXT PRIMARY KEY,
                     last_success TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS clarification_rules (
+                    selector TEXT PRIMARY KEY,
+                    id TEXT NOT NULL UNIQUE,
+                    revision INTEGER NOT NULL,
+                    scope TEXT NOT NULL CHECK (scope IN ('once', 'series', 'always')),
+                    destination TEXT,
+                    event_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS clarification_questions (
+                    code TEXT PRIMARY KEY,
+                    occurrence TEXT NOT NULL UNIQUE,
+                    event_id TEXT NOT NULL,
+                    event_start TEXT NOT NULL,
+                    event_json TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    claim_token TEXT UNIQUE,
+                    lease_until TEXT,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    answer_rule_id TEXT,
+                    answer_revision INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_clarification_questions_start
+                    ON clarification_questions(event_start, code);
+                CREATE TABLE IF NOT EXISTS clarification_windows (
+                    window_start TEXT NOT NULL,
+                    window_end TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (window_start, window_end)
+                );
+                CREATE TABLE IF NOT EXISTS clarification_generation (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    generation INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO clarification_generation (id, generation) VALUES (1, 0);
+                CREATE TABLE IF NOT EXISTS clarification_pending (
+                    selector TEXT PRIMARY KEY,
+                    id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    scope TEXT NOT NULL CHECK (scope IN ('once', 'series', 'always')),
+                    destination TEXT,
+                    event_json TEXT NOT NULL
                 );
             """)
             alarm_cols = {row[1] for row in conn.execute("PRAGMA table_info(alarm_state)")}
@@ -771,9 +814,16 @@ class Store:
             return True
 
     def reconcile_morning_plan(
-        self, plan: Plan, now: datetime, *, expected: Plan | None,
+        self, plan: Plan, now: datetime, *, expected: Plan | None, clarification: bool = False,
     ) -> bool:
-        """CAS the plan and per-kind reminders, preserving last-good on outage."""
+        """CAS the plan and per-kind reminders, preserving last-good on outage.
+
+        ``clarification`` reconciles a user-confirmed destination change for an
+        upcoming event: a changed deadline that is already past becomes due now
+        instead of being dropped, while the plan keeps its real deadlines. Prep
+        is retired once leave is due. Existing rows for unchanged deadlines are
+        preserved; a missing overdue row skipped by morning can be created.
+        """
         from commutecompass.format import format_leave_ping, format_prep_ping
 
         instant = now.astimezone(UTC)
@@ -796,14 +846,29 @@ class Store:
             )
             if transient and plan.event.start.astimezone(UTC) > instant:
                 return True
+            upcoming = plan.event.start.astimezone(UTC) > instant
+            old_leave = expected.leave_at if expected else None
+            leave = plan.leave_at.astimezone(UTC) if plan.leave_at is not None else None
+            # A removed or rescheduled leave row is about to be retired. Only
+            # the same departure may inherit its due/consumed state for prep.
+            leave_due = clarification and upcoming and leave is not None and (
+                leave <= instant
+                or (old_leave is not None and leave == old_leave.astimezone(UTC)
+                    and self._obsolete_prep(conn, plan, plan.event.id, now))
+            )
             for kind, deadline, old_deadline, formatter in (
                 ("prep", plan.prep_at, expected.prep_at if expected else None, format_prep_ping),
-                ("leave", plan.leave_at, expected.leave_at if expected else None, format_leave_ping),
+                ("leave", plan.leave_at, old_leave, format_leave_ping),
             ):
                 unchanged = (deadline is not None and old_deadline is not None
                              and deadline.astimezone(UTC) == old_deadline.astimezone(UTC))
                 obsolete = (plan.event.start.astimezone(UTC) <= instant
-                            or deadline is None or (kind == "prep" and plan.error == "too_imminent"))
+                            or deadline is None or (kind == "prep" and plan.error == "too_imminent")
+                            or (kind == "prep" and leave_due))
+                if (clarification and not obsolete and not unchanged and deadline is not None
+                        and deadline.astimezone(UTC) <= instant):
+                    self._clamp_due_ping(conn, plan.event.id, kind, formatter(plan), now)
+                    continue
                 if obsolete or (not unchanged and deadline is not None
                                 and deadline.astimezone(UTC) < instant):
                     self._retire_pings(conn, plan.event.id, kind)
@@ -822,13 +887,45 @@ class Store:
                     )
                     continue
                 if deadline.astimezone(UTC) < instant:
-                    continue  # Never manufacture a missed morning alarm.
+                    if clarification and unchanged and not current:
+                        # Morning may have saved the plan but skipped its overdue ping.
+                        self._clamp_due_ping(conn, plan.event.id, kind, formatter(plan), now)
+                    continue  # Never manufacture a missed alarm during ordinary morning runs.
                 self._retire_pings(conn, plan.event.id, kind)
                 conn.execute(
                     "INSERT INTO pings (id, event_id, kind, fire_at, message) VALUES (?, ?, ?, ?, ?)",
                     (str(uuid4()), plan.event.id, kind, deadline.isoformat(), formatter(plan)),
                 )
             return True
+
+    @staticmethod
+    def _clamp_due_ping(
+        conn: sqlite3.Connection, event_id: str, kind: str, message: str, now: datetime,
+    ) -> None:
+        """Make an overdue reminder due now, at most once per generation.
+
+        A consumed current row is never reissued; a pending row keeps its ID and
+        retry count and never moves later; otherwise one new row fires now.
+        """
+        rows = conn.execute(
+            "SELECT id, fire_at, fired FROM pings WHERE event_id = ? AND kind = ? AND retired = 0",
+            (event_id, kind),
+        ).fetchall()
+        if any(fired for _, _, fired in rows):
+            return
+        instant = now.astimezone(UTC)
+        if rows:
+            for ping_id, raw_time, _ in rows:
+                fire_at = min(datetime.fromisoformat(raw_time).astimezone(UTC), instant)
+                conn.execute(
+                    "UPDATE pings SET fire_at = ?, message = ? WHERE id = ? AND fired = 0",
+                    (fire_at.astimezone(now.tzinfo).isoformat(), message, ping_id),
+                )
+            return
+        conn.execute(
+            "INSERT INTO pings (id, event_id, kind, fire_at, message) VALUES (?, ?, ?, ?, ?)",
+            (str(uuid4()), event_id, kind, now.isoformat(), message),
+        )
 
     def pending_pings(self, before: datetime) -> list[PingEntry]:
         """Return all unfired pings with fire_at <= before."""

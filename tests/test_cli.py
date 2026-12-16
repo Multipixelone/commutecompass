@@ -1217,7 +1217,9 @@ class TestStatusCommand:
             mock.patch("commutecompass.weather.weather_buffer",
                        return_value=WeatherBuffer(buffers[1], None)),
         ):
-            plan = plan_event(event, cfg, mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            store = Store(cfg.paths.db_path)
+            store.init_schema()
+            plan = plan_event(event, cfg, mock.MagicMock(), store, mock.MagicMock())
         entry = self._status_payload(runner, tmp_path, plan)["plans"][0]
         depart = datetime.fromisoformat(entry["depart_at"])
         arrive = datetime.fromisoformat(entry["arrive_at"])

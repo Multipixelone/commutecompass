@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from commutecompass.calendar_client import AuthError, CalendarClient
+from commutecompass.clarification_delivery import observe_window
 from commutecompass.config import Config
 from commutecompass.format import format_digest
 from commutecompass.mta import fetch_alerts
@@ -71,6 +72,7 @@ def run(config: Config) -> None:
     events: list[Event] = []
     auth_failed = False
     calendar_available = False
+    fetched_at = now_nyc()
     try:
         events = calendar_client.fetch_events(
             calendars=[
@@ -152,6 +154,7 @@ def run(config: Config) -> None:
     # Only a successful fetch can establish absence; failure must leave all
     # stored plans and pings (including fired history and retries) untouched.
     if calendar_available:
+        observe_window(store, plans, today_start, today_end, fetched_at)
         event_ids_today = {e.id for e in events}
         for existing_plan in existing_today:
             if existing_plan.event.id not in event_ids_today:
