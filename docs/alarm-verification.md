@@ -1,34 +1,33 @@
 # Alarm verification and activation
 
-## Explicit manual snoozes (2026-11-07): offline validation passed
+## Explicit manual snoozes
 
-The manual-count extension is based on `0111b87`, preserving the earlier shared
-prep advance/fallback geometry and existing 390-second global snooze defaults.
-Its [request/lifecycle contract](alarm-design.md#explicit-manual-snooze-budget)
-and [HA extension](alarm-ha-contract.md#explicit-manual-snooze-extension) are
-separate from the earlier validation results below. A background validator checked
-the reconciled 19-path staged change in `omos/manual-wake-snoozes`; all five
-required checks passed. Result recording afterward changed documentation only.
-No push, deployment, restart, playback or live HA write occurred. The separate
-infra/HA consumer integration remains required and was not validated here.
+**600-second revision: focused offline checks passed; not deployed.** On 2026-12-16,
+`pytest -q tests/test_manual_snooze_count.py tests/test_alarm*.py` passed 807 tests.
+Nine focused Home Assistant 2026.11.3 runtime tests passed, covering manual policy,
+fallback timing, lighting, notifications and dashboard controls. The [manual wake contract](alarm-design.md#explicit-manual-snooze-budget)
+changes only explicit counts. Both upstream ordinary snooze defaults remain 390 seconds;
+the Link configuration overrides ordinary wake-window snoozes to 600 seconds.
+The [earlier offline checks](#executed-offline-checks) predate this revision;
+they do not validate the new timing or the [coordinated HA rollout](alarm-ha-contract.md#changing-the-manual-interval).
 
-### Current source reconciliation — not an executed result
+### Current verification targets — not an executed result
 
-| Area | Inspected definitions | Source-observed behavior |
+| Area | Definitions to check | Required behavior |
 |---|---|---|
 | Request | `cli.py::alarm_wake`, `_alarm_publish_result`, `alarm_status`; `alarm_state.py::parse_manual_deadline` | `--snoozes 0..12`; `--allow-late` only with count, required for first < now; `--force` only calendar conflict override; exact first/final and count in output |
-| Selection/publication | `alarm.py::manual_first_alarm`, `_compute_wake`, `_retained`, `build_payload`, `build_schedule` | First = final − N × 390 seconds; only manual winner carries count; omitted count uses configured lead; retained publication carries policy; v1 selects `manual` only for explicit counts |
+| Selection/publication | `alarm.py::manual_first_alarm`, `_compute_wake`, `_retained`, `build_payload`, `build_schedule` | First = final − N × 600 seconds; only manual winner carries count; omitted count uses configured lead; retained publication carries policy; v1 selects `manual` only for explicit counts |
 | Durable intent | `alarm_state.py::ManualWake`, `load_manual`, `save_manual`; `store.py::init_schema`, `load_alarm_manual`, `save_alarm_manual` | Optional count stored with one-shot intent; old missing column/NULL means omitted policy; invalid counts rejected without coercion |
-| Wire/config | `alarm_contract.py::validate_manual_snoozes`, `_validate`, `serialize_schedule`, `parse_schedule`; `config.py::AlarmWindowConfig` | Strict integer 0–12; v1 appends `snoozes` only for `manual`; manual pair uses N × 390 independently of configured first lead; default legacy helper `input_text.commute_manual_wake_policy` |
+| Wire/config | `alarm_contract.py::validate_manual_snoozes`, `_validate`, `serialize_schedule`, `parse_schedule`; `config.py::AlarmWindowConfig` | Strict integer 0–12; v1 appends `snoozes` only for `manual`; manual pair uses N × 600 independently of configured first lead; default legacy helper `input_text.commute_manual_wake_policy` |
 | Adoption/cache | `alarm_daemon.py::_manual_policy`, `inputs_from_states`, `_manual_count`, `_commute_deadline`, `AlarmCache` | Legacy policy requires exact UTC wake/deadline pair and count geometry; active/pending policies and accepted-control timestamp cached separately |
 | Lifecycle | `alarm_daemon.py::_window_step`, `_step` and daemon restart recovery | Explicit policy/final immutable once active; only accepted stop/snooze actions increment budget; explicit max-ring auto-timeout disabled; final ignores HA stop/snooze, with existing desktop dismissal and recovery boundary |
 
 Important distinctions confirmed during reconciliation:
 
-- Legacy `build_payload` sends **an integer `manual_snoozes` for explicit intent,
-  otherwise `""`**. Ordinary legacy payloads therefore gain a clearing field;
-  only the old **v1** strings are byte-for-byte unchanged. HA must write an empty
-  policy helper for the clear case, not retain yesterday's count.
+- Legacy `build_payload` sends **an integer `manual_snoozes` for a selected
+  explicit manual wake, otherwise `""`**. HA must write an empty policy helper
+  for the clear case, not retain yesterday's count. The `commute`, `legacy`
+  and `none` v1 strings are unchanged.
 - The legacy helper is JSON with exactly `wake_at`, `deadline_at`, `snoozes`;
   its timestamps must be UTC (`Z` or `+00:00`). Empty string is known clear;
   missing, malformed or mismatched policy is unknown. Unknown policy is not wake
@@ -55,7 +54,7 @@ ran or passed, nor evidence of a deployed HA consumer.
 
 | Gate | Required offline evidence |
 |---|---|
-| Exact timing | Final 10:00/N3 → first 09:40:30; prompt snooze targets 09:47:00, 09:53:30, 10:00. N0 first=final; N1 first09:53:30; N12 first08:42. No rounding, no extra prep/first/deadline lead, global settings unchanged |
+| Exact timing | Final 10:00/N3 → first 09:30:00; nominal targets 09:40, 09:50, 10:00. Acceptance at 09:30:31 targets 09:40:31; at 09:52 targets 10:00. N0 first=final; N1 first 09:50; N12 first 08:00. No rounding or extra prep/first/deadline lead; global settings unchanged |
 | CLI safety | Bounds/types rejected before persistence; omitted count is not zero; W=now accepted; W<now rejected without `--allow-late`, even with force; flag requires count; explicit past final/date rejected; clear excludes policy flags; failed publication leaves saved intent for retry |
 | Winner isolation | Earlier calendar final wins unless forced, never inherits count; fallback does not replace manual; earlier logical days still win; DST folds/gaps, midnight and 02:00 ownership preserved |
 | Budget/final | Both stop and snooze spend exactly one unit only when accepted; stale/duplicate/simultaneous controls and controls during snooze do not double spend; timeout does not spend or silence explicit rings; exhausted budget cannot stop audio; final wins simultaneous controls and preserves continuous audio/ramp |
@@ -63,7 +62,8 @@ ran or passed, nor evidence of a deployed HA consumer.
 | Wire | Original v1 strings unchanged; manual key order and geometry independent of global lead; reject missing/extra/bool/fraction/string counts and mismatched pairs; actual serialized lengths for N0/3/12, null/filled prep and microseconds ≤255 (maximum expected 247); exact readback and idempotent retry |
 | Legacy helper | Integer versus empty payload; empty helper clears; missing/invalid/mismatched helper unknown; UTC-only exact pair; partial multi-helper updates, ordinary publication after manual, cached policy during outage, HA restart restoration |
 | Unchanged behavior | Shared calendar/fallback advance and aliases, unadvanced nap cap, omitted-count policy, naps/prep-only/disabled windows, earlier-only ordinary replans, audio restoration/failure latch, off/skip/desktop completion, phone/critical-alert cadence |
-| HA integration | Rendered/evaluated Nix plus native HA template/runtime scenarios for helpers, publication scripts, v1 selector, next-alarm sensor and lighting; manual 09:40:30 retained; N0 accepted; fade lead applied once; fake end-to-end publication → adoption → budget/final |
+| HA integration | Rendered/evaluated Nix plus native HA template/runtime scenarios for helpers, publication scripts, v1 selector, next-alarm sensor and lighting; N3 lights 09:20 / first 09:30 / final 10:00; N0 accepted; fade lead applied once; fake end-to-end publication → adoption → budget/final |
+| Interval migration | Reject old nonzero pairs as explicit policies, including restored helpers. Test an incompatible stored v1 snapshot as well as incoming data. Verify retirement before cutover, then fresh publication and adoption without a stale pending wake. Do not infer a manual count from timing alone: N6 spans the same hour as a configured 60-minute window. |
 
 The documentation's YAML validator example remains a review artifact, not
 installed configuration. Existing `tests/test_alarm_contract.py` inspects that
@@ -72,6 +72,15 @@ a native HA runtime execution of its manual branch. Test owners must cover the
 new branch and every length combination; the infra owner must supply offline
 consumer evidence. No fresh infra inspection was available to this docs lane;
 the earlier 60-minute inspection below does not demonstrate manual support.
+
+## Explicit manual snoozes (2026-11-07): offline validation passed
+
+Historical result for the original extension based on `0111b87`, **not** the
+600-second revision. A background validator checked the reconciled 19-path
+staged change in `omos/manual-wake-snoozes`; all five required checks passed.
+Result recording afterward changed documentation only. No push, deployment,
+restart, playback or live HA write occurred. The separate infra/HA consumer
+integration was not validated here.
 
 ### Executed offline checks
 
@@ -308,8 +317,10 @@ render the versioned script before any separately authorized migration.
   helper. Missing anchors must be cleared to offset-bearing epoch-zero text,
   `1970-01-01T00:00:00+00:00`, not left stale.
 - Keyboard/mouse activity is enabled: the desktop is out of reach of bed.
-  Before final, HA stop means 6-minute-30-second capped snooze; final ignores HA stop
-  and snooze. Master-off and explicit skip/clear remain escape hatches.
+  Before final, HA stop follows the window's snooze policy: up to 600 seconds
+  against an explicit manual budget, or the configured interval (default 390
+  seconds) for uncounted windows. Final ignores HA stop and snooze. Master-off
+  and explicit skip/clear remain escape hatches.
 - Heartbeat proves connectivity, not functioning sound. Existing fallback also
   requires acknowledgement of the specific wake after successful playback
   start; `input_boolean.commute_alarm_audio_failed` overrides it on playback
@@ -501,8 +512,8 @@ docs lane.
    **`input_boolean.morning_meds_taken`** is off; toggle it once, guarding
    repeated/stale action delivery so it never toggles back. Clear the
    notification on the `window_done` completion event.
-4. HA stop maps to 6-minute-30-second snooze capped at L before final, subject
-   to any explicit manual budget, and is ignored in final. Phone actions cannot
+4. Verify HA stop and Snooze both respect the [manual budget](#explicit-manual-snoozes)
+   or the configured uncounted interval, capped at final. Phone actions cannot
    bypass the phase gate or an exhausted budget.
 5. Leave existing iOS Clock and critical alerts untouched. The compatibility of
    those layers with the silent intent is **OPEN for Finn's decision**.

@@ -529,7 +529,7 @@ def _alarm_publish_result(cfg: Config, *, dry_run: bool = False) -> None:
     if result.manual_snoozes is not None:
         click.echo(f"Selected manual: first ring {result.wake_at.isoformat()}, "
                    f"final {result.deadline_at.isoformat() if result.deadline_at else '-'}, "
-                   f"{result.manual_snoozes} accepted snoozes at 390-second intervals")
+                   f"{result.manual_snoozes} accepted snoozes at {MANUAL_SNOOZE_SECONDS}-second intervals")
     if result.warning:
         click.echo(f"Warning: {result.warning}", err=True)
     if not dry_run and not ok:
@@ -543,7 +543,7 @@ def _alarm_publish_result(cfg: Config, *, dry_run: bool = False) -> None:
 @click.option("--force", is_flag=True, help="Select this deadline even over an earlier calendar wake.")
 @click.option(
     "--snoozes", type=click.IntRange(0, MAX_MANUAL_SNOOZES),
-    help="Accepted 390-second snoozes before the exact final (0..12).",
+    help=f"Accepted {MANUAL_SNOOZE_SECONDS}-second snoozes before the exact final (0..12).",
 )
 @click.option(
     "--allow-late", is_flag=True,
@@ -609,7 +609,7 @@ def _alarm_wake_apply(
         save_manual(cfg, intent)
         if snoozes is not None:
             click.echo(f"Pending manual: first ring {first.isoformat()}, final {deadline.isoformat()}, "
-                       f"{snoozes} accepted snoozes at 390-second intervals; "
+                       f"{snoozes} accepted snoozes at {MANUAL_SNOOZE_SECONDS}-second intervals; "
                        f"force={'yes' if force else 'no'} (selection/conflicts follow)")
     # Persistence precedes HA: a failed push remains pending for the next publish.
     _alarm_publish_result(cfg)
@@ -709,7 +709,7 @@ def alarm_status(ctx: click.Context, as_json: bool) -> None:
             f"force={'yes' if manual.force else 'no'}, "
             f"conflict={'yes' if manual_info['conflict'] else 'no'}"
         )
-        policy = (f", {manual.manual_snoozes} accepted snoozes at 390-second intervals"
+        policy = (f", {manual.manual_snoozes} accepted snoozes at {MANUAL_SNOOZE_SECONDS}-second intervals"
                   if manual.manual_snoozes is not None else "")
         if manual.manual_snoozes is None:
             click.echo(f"Pending manual: leave {to_nyc(manual.deadline_at).isoformat()} ({flags})")

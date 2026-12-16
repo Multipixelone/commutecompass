@@ -5,7 +5,7 @@ No activation, infra pin change, notification cadence change, or live-device
 verification is implied. The application defaults to `legacy` publication.
 The earlier shared calendar/fallback advance revision has recorded offline
 validation. That result does **not** validate the explicit manual-snooze extension
-below. See [alarm-verification.md](alarm-verification.md#explicit-manual-snoozes-2026-11-07-validation-pending)
+below. See [alarm-verification.md](alarm-verification.md#explicit-manual-snoozes)
 for the current source checkpoint and pending validator/infra work. The manual
 extension requires coordinated HA consumers even though the version stays 1.
 
@@ -68,7 +68,7 @@ Kinds:
 | Kind | Wake | Deadline | Next prep | `snoozes` |
 |---|---|---|---|---|
 | `commute` | required | required; wake = deadline − configured first lead | optional | absent |
-| `manual` | required | required; wake = deadline − N × 390 seconds | optional | required integer N, 0–12 |
+| `manual` | required | required; wake = deadline − N × 600 seconds | optional | required integer N, 0–12 |
 | `legacy` | required | null | optional | absent |
 | `none` | null | null | null | absent |
 
@@ -93,16 +93,18 @@ snooze override. Its v1 kind is `manual`; the only added key is `snoozes`, appen
 remain byte-for-byte unchanged. An omitted count keeps configured manual behavior
 and the existing `commute` wire kind, not `manual` with a null count.
 
-Example for final 10:00 NYC on an EST date, N=3, no nap cap:
+Example for N=3 on an EST date, no nap cap: first 09:30 NYC (14:30 UTC),
+final 10:00 NYC (15:00 UTC). [Retire old nonzero policies](#changing-the-manual-interval)
+before switching the interval.
 
 ```json
 {
-  "snapshot": "{\"v\":1,\"id\":\"34d3d3db0cba4eedb39eb9986f71d7d7\",\"issued_at\":\"2026-11-08T01:00:00Z\",\"kind\":\"manual\",\"wake_at\":\"2026-11-08T14:40:30Z\",\"deadline_at\":\"2026-11-08T15:00:00Z\",\"next_prep_at\":null,\"snoozes\":3}",
+  "snapshot": "{\"v\":1,\"id\":\"34d3d3db0cba4eedb39eb9986f71d7d7\",\"issued_at\":\"2026-11-08T01:00:00Z\",\"kind\":\"manual\",\"wake_at\":\"2026-11-08T14:30:00Z\",\"deadline_at\":\"2026-11-08T15:00:00Z\",\"next_prep_at\":null,\"snoozes\":3}",
   "next_event": ""
 }
 ```
 
-Validate `deadline_at - wake_at == N * 390 seconds` as elapsed UTC time,
+Validate `deadline_at - wake_at == N * 600 seconds` as elapsed UTC time,
 **independently of the configured first lead**. Both instants are required even
 for N=0, when they are equal. Reject missing/null counts, booleans, floats,
 numeric strings, out-of-range values, wrong geometry and `snoozes` on any other
@@ -130,7 +132,7 @@ selected policy in `alarm.window.manual_policy_entity`, whose application defaul
 resetting `initial`. Required helper value for the same example:
 
 ```json
-{"wake_at":"2026-11-08T14:40:30Z","deadline_at":"2026-11-08T15:00:00Z","snoozes":3}
+{"wake_at":"2026-11-08T14:30:00Z","deadline_at":"2026-11-08T15:00:00Z","snoozes":3}
 ```
 
 Use UTC timestamps (`Z` or `+00:00`); the daemon rejects naive or nonzero-offset
@@ -223,7 +225,7 @@ activation approval. Omit `initial` so helper state restores on HA restart.
 The example uses the application default 37-minute first lead (2220 seconds),
 not the separately configured 60-minute infra lead. For the 60-minute integration
 example, the **`commute`** validator's duration must be 3600 seconds. The
-**`manual`** branch always uses N × 390 seconds, never that configured lead.
+**`manual`** branch always uses N × 600 seconds, never that configured lead.
 Change producer and consumer validation together; do not subtract prep advance
 in HA. This revised documentation example is not rendered/deployed HA evidence;
 its manual branch needs offline native-template/runtime validation.
@@ -304,7 +306,7 @@ script:
               {% elif p.kind == 'manual' %}
                 {% if ns.ok and p.wake_at is not none and p.deadline_at is not none
                       and p.snoozes is integer and 0 <= p.snoozes <= 12 %}
-                  {% set ns.ok = (as_datetime(p.deadline_at) - as_datetime(p.wake_at)).total_seconds() == p.snoozes * 390 %}
+                  {% set ns.ok = (as_datetime(p.deadline_at) - as_datetime(p.wake_at)).total_seconds() == p.snoozes * 600 %}
                 {% else %}
                   {% set ns.ok = false %}
                 {% endif %}
@@ -488,12 +490,42 @@ alarm boundary. Activation
 and rollback require separate authorization. Missing entities are not rollback.
 No upstream publication or infra pin change is authorized by this implementation.
 
+### Changing the manual interval
+
+**Do not mix revisions.** Neither v1 nor the legacy policy helper carries an
+interval or a new version tag. For N > 0, a pair published under the previous
+390-second rule fails the 600-second check, and vice versa. N=0 still has
+wake = deadline; an omitted count still uses configured timing.
+
+1. With authorization, keep a separate backup alarm and choose an idle period.
+   Let active sessions finish. Before switching, identify pending nonzero
+   requests and confirm any replacement with the user: the same count now
+   starts earlier. Use the **old** stack to retire old intent and publish an
+   ordinary schedule (see [`alarm wake --clear`](alarm-design.md#request-and-timing)).
+   This changes the live schedule; it does not dismiss an active alarm.
+2. Verify that no old nonzero pair remains in the stored v1 snapshot, legacy
+   helper or daemon's pending state. The example v1 script validates **both**
+   the incoming and stored snapshots: even an expired incompatible record can
+   block replacement. If retirement cannot be verified, stop and involve the HA
+   owner. Do not bypass validation, delete caches or treat an invalid value as
+   a clear.
+3. Coordinate the publisher, daemon and HA validators, selection and lighting
+   consumers before accepting new counted requests. Reissue any confirmed
+   request with the intended date and check the earlier first ring for late
+   consent. Verify the selected schedule, exact pair and count, daemon adoption
+   and light timing before relying on it. For rollback, retire incompatible
+   nonzero policies with the matching stack first, under separate authorization.
+
 For **explicit manual counts**, legacy mode also needs its new helper/payload
 consumer; choosing legacy is not a bypass for that requirement. Follow the
 [required infra/HA integration checklist](alarm-design.md#required-infraha-integration-for-manual-counts),
 including offline validation and seconds-preserving lighting. Keep the existing
 fade lead exactly once before the published first ring, including N=0. No extra
-prep advance or global deadline lead belongs on a manual pair.
+prep advance or global deadline lead belongs on a manual pair. A 60-minute gap
+alone cannot distinguish N=6 from an ordinary 60-minute window; require the
+explicit count and matching pair.
+
+### Ordinary window invariants
 
 For calendar and fallback windows, L is the base final (`Plan.leave_at` or
 `alarm.fallback_time`) minus the one shared `alarm.window.prep_advance_minutes`

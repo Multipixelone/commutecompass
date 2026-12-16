@@ -122,10 +122,14 @@ scripts/alarm-wake.sh --leave 10:00 --snoozes 3
 scripts/alarm-status.sh
 ```
 
-Report first ring **09:40:30**, final deadline **10:00:00**, interval
-**6 minutes 30 seconds (390 seconds)**, and maximum **3** accepted snoozes,
-subject to the command's calendar-conflict and publication results. The requested
-time is the final deadline. Delayed actions may leave fewer full snoozes.
+An explicit count (integer **0–12**) sets the maximum number of accepted
+snoozes. The requested time is the **final deadline**. If this manual wake wins
+and publication succeeds, report first ring **09:30:00**, final **10:00:00**,
+and up to **3** snoozes of **10 minutes (600 seconds)** each. With prompt
+responses the nominal targets are **09:40**, **09:50** and **10:00**. A delayed
+response can shorten the last snooze or leave fewer opportunities; it cannot
+move the deadline. Report any calendar conflict or failed publication instead
+of confirming an alarm that wasn't selected or published.
 
 > final alarm at 10 tomorrow, no snoozes
 

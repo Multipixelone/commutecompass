@@ -44,7 +44,7 @@ from commutecompass.alarm_state import ManualWake, load_manual, save_manual
 from commutecompass.config import AlarmConfig, Config
 
 DEADLINE = _nyc(2026, 10, 15, 10)
-FIRST = _nyc(2026, 10, 15, 9, 40).replace(second=30)
+FIRST = _nyc(2026, 10, 15, 9, 30)
 ISSUED = _nyc(2026, 10, 15, 5)
 SETTINGS = Settings(window=WindowSettings(first_lead=timedelta(hours=1)))
 
@@ -64,13 +64,13 @@ def first_ring(count: int = 3, *, wake: datetime = FIRST) -> DaemonState:
 
 @pytest.mark.parametrize("count,expected", [
     (0, DEADLINE),
-    (1, _nyc(2026, 10, 15, 9, 53).replace(second=30)),
+    (1, _nyc(2026, 10, 15, 9, 50)),
     (3, FIRST),
 ])
 def test_explicit_count_sets_exact_first_ring_not_global_lead(
     tmp_path: Path, count: int, expected: datetime,
 ) -> None:
-    # Catches treating zero as omission, rounded minutes, or a global-lead override.
+    # Catches treating zero as omission or applying the configured lead or snooze interval.
     cfg = _config(tmp_path)
     cfg.alarm.window.first_alarm_lead_minutes = 60
     cfg.alarm.window.calendar_advance_minutes = 15
@@ -123,10 +123,10 @@ def test_explicit_budget_belongs_only_to_manual_winner(tmp_path: Path, force: bo
 
 
 @pytest.mark.parametrize("deadline,now,expected_utc", [
-    (_nyc(2026, 10, 16, 0, 10), _nyc(2026, 10, 15, 20), "2026-10-16T03:50:30+00:00"),
-    (_nyc(2026, 3, 8, 3, 10), _nyc(2026, 3, 7, 20), "2026-03-08T06:50:30+00:00"),
+    (_nyc(2026, 10, 16, 0, 10), _nyc(2026, 10, 15, 20), "2026-10-16T03:40:00+00:00"),
+    (_nyc(2026, 3, 8, 3, 10), _nyc(2026, 3, 7, 20), "2026-03-08T06:40:00+00:00"),
     (_nyc(2026, 11, 1, 1, 10).replace(fold=1), _nyc(2026, 10, 31, 20),
-     "2026-11-01T05:50:30+00:00"),
+     "2026-11-01T05:40:00+00:00"),
 ])
 def test_count_timeline_crosses_midnight_and_dst_as_absolute_seconds(
     tmp_path: Path, deadline: datetime, now: datetime, expected_utc: str,
@@ -219,7 +219,7 @@ def manual_wire() -> str:
     return (
         '{"v":1,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
         '"issued_at":"2026-10-15T09:00:00Z","kind":"manual",'
-        '"wake_at":"2026-10-15T13:40:30Z","deadline_at":"2026-10-15T14:00:00Z",'
+        '"wake_at":"2026-10-15T13:30:00Z","deadline_at":"2026-10-15T14:00:00Z",'
         '"next_prep_at":null,"snoozes":3}'
     )
 
@@ -236,7 +236,7 @@ def test_manual_wire_is_canonical_and_independent_of_global_lead() -> None:
 
 
 @pytest.mark.parametrize("count,wake", [
-    (0, DEADLINE), (3, FIRST), (12, _nyc(2026, 10, 15, 8, 42)),
+    (0, DEADLINE), (3, FIRST), (12, _nyc(2026, 10, 15, 8)),
 ])
 @pytest.mark.parametrize("with_prep,expected_length", [(False, 221), (True, 246)])
 def test_manual_wire_microsecond_boundaries_fit_ha_helper(
@@ -264,13 +264,17 @@ def test_manual_wire_rejects_invalid_count_without_coercion(bad: object) -> None
         parse_schedule(json.dumps(body, separators=(",", ":")))
 
 
-@pytest.mark.parametrize("change", ["missing_count", "wrong_timing", "commute_with_count"])
+@pytest.mark.parametrize("change", [
+    "missing_count", "wrong_timing", "old_geometry", "commute_with_count",
+])
 def test_manual_wire_requires_count_and_matching_pair_only_for_manual(change: str) -> None:
     body = json.loads(manual_wire())
     if change == "missing_count":
         del body["snoozes"]
     elif change == "wrong_timing":
-        body["wake_at"] = "2026-10-15T13:40:00Z"
+        body["wake_at"] = "2026-10-15T13:30:01Z"
+    elif change == "old_geometry":
+        body["wake_at"] = "2026-10-15T13:40:30Z"  # Previously valid at 390s per snooze.
     else:
         body["kind"] = "commute"
         body["wake_at"] = "2026-10-15T13:00:00Z"
@@ -292,13 +296,15 @@ def test_pre_extension_v1_has_no_snooze_key_and_still_parses(kind: str) -> None:
     assert schedule.manual_snoozes is None
 
 
-def legacy_states(cfg: AlarmConfig) -> dict[str, Any]:
+def legacy_states(
+    cfg: AlarmConfig, *, wake: datetime = FIRST, deadline: datetime = DEADLINE, count: int = 3,
+) -> dict[str, Any]:
     return {
-        cfg.wake_utc_entity: {"state": FIRST.astimezone(UTC).isoformat()},
-        cfg.window.deadline_utc_entity: {"state": DEADLINE.astimezone(UTC).isoformat()},
+        cfg.wake_utc_entity: {"state": wake.astimezone(UTC).isoformat()},
+        cfg.window.deadline_utc_entity: {"state": deadline.astimezone(UTC).isoformat()},
         cfg.window.manual_policy_entity: {"state": json.dumps({
-            "wake_at": FIRST.astimezone(UTC).isoformat(),
-            "deadline_at": DEADLINE.astimezone(UTC).isoformat(), "snoozes": 3,
+            "wake_at": wake.astimezone(UTC).isoformat(),
+            "deadline_at": deadline.astimezone(UTC).isoformat(), "snoozes": count,
         })},
     }
 
@@ -322,7 +328,7 @@ def test_legacy_and_v1_inputs_preserve_manual_policy_without_global_lead_match()
 
 
 @pytest.mark.parametrize("field,value", [
-    ("wake_at", "2026-10-15T13:40:31+00:00"),
+    ("wake_at", "2026-10-15T13:30:01+00:00"),
     ("deadline_at", "2026-10-15T14:00:01+00:00"),
     ("snoozes", -1), ("snoozes", 1.5), ("snoozes", 13),
     ("snoozes", True), ("snoozes", False),
@@ -338,6 +344,14 @@ def test_stale_or_invalid_legacy_helper_does_not_attach_budget_to_another_pair(
     states[cfg.window.manual_policy_entity]["state"] = json.dumps(policy)
     inputs = inputs_from_states(states, cfg)
     assert inputs.manual_snoozes is None
+
+
+def test_legacy_policy_rejects_old_geometry_even_when_helpers_match() -> None:
+    cfg = AlarmConfig()
+    old_wake = _nyc(2026, 10, 15, 9, 40).replace(second=30)
+    inputs = inputs_from_states(legacy_states(cfg, wake=old_wake), cfg)
+    assert inputs.wake_at == old_wake and inputs.deadline_at == DEADLINE
+    assert inputs.manual_snoozes is None and not inputs.manual_policy_known
 
 
 @pytest.mark.parametrize("policy_state", [None, "broken", '{"snoozes":3}'])
@@ -381,32 +395,38 @@ def local_publish(cli_config: Config, monkeypatch: pytest.MonkeyPatch) -> Mock:
     return publisher
 
 
-def test_cli_confirmation_and_status_keep_half_minute_precision_and_count(
+def test_cli_confirmation_and_status_show_six_snoozes_from_eleven_to_noon(
     cli_config: Config, local_publish: Mock, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    result = CliRunner().invoke(cli.cli, ["alarm", "wake", "--leave", "10am", "--snoozes", "3"])
+    # Use a different configured lead so ordinary timing cannot give the same result.
+    cli_config.alarm.window.first_alarm_lead_minutes = 37
+    wake = _nyc(2026, 10, 15, 11)
+    deadline = _nyc(2026, 10, 15, 12)
+    result = CliRunner().invoke(cli.cli, ["alarm", "wake", "--leave", "12:00", "--snoozes", "6"])
     assert result.exit_code == 0, result.output
-    assert "09:40:30" in result.output and "10:00" in result.output
-    assert "3" in result.output and "snooz" in result.output.lower()
+    assert f"first ring {wake.isoformat()}" in result.output
+    assert f"final {deadline.isoformat()}" in result.output
+    assert "6 accepted snoozes" in result.output
     saved = load_manual(cli_config, ISSUED)
-    assert saved is not None and saved.manual_snoozes == 3
+    assert saved is not None and saved.deadline_at == deadline and saved.manual_snoozes == 6
     states = {
-        **legacy_states(cli_config.alarm),
+        **legacy_states(cli_config.alarm, wake=wake, deadline=deadline, count=6),
         cli_config.alarm.enabled_entity: {"state": "on"},
         cli_config.alarm.next_alarm_entity: {
-            "state": FIRST.isoformat(), "attributes": {"kind": "wake"},
+            "state": wake.isoformat(), "attributes": {"kind": "wake"},
         },
     }
     monkeypatch.setattr("commutecompass.alarm_daemon.fetch_states", lambda *_args: states)
     status = CliRunner().invoke(cli.cli, ["alarm", "status", "--json"])
     assert status.exit_code == 0, status.output
     manual = json.loads(status.output)["manual"]
-    assert manual["manual_snoozes"] == 3
-    assert datetime.fromisoformat(manual["wake_at"]) == FIRST
+    assert manual["manual_snoozes"] == 6 and manual["snooze_seconds"] == 600
+    assert datetime.fromisoformat(manual["wake_at"]) == wake
     assert manual["selected"] is True
     human = CliRunner().invoke(cli.cli, ["alarm", "status"])
     assert human.exit_code == 0, human.output
-    assert "09:40:30" in human.output and "3" in human.output
+    assert f"first ring {wake.isoformat()}" in human.output
+    assert "6 accepted snoozes" in human.output
 
 
 def test_status_matching_sensor_without_verified_policy_does_not_claim_manual_selected(
@@ -433,8 +453,8 @@ def test_status_matching_sensor_without_verified_policy_does_not_claim_manual_se
 
 @pytest.mark.parametrize("count,expected", [
     (0, DEADLINE),
-    (1, _nyc(2026, 10, 15, 9, 53).replace(second=30)),
-    (12, _nyc(2026, 10, 15, 8, 42)),
+    (1, _nyc(2026, 10, 15, 9, 50)),
+    (12, _nyc(2026, 10, 15, 8)),
 ])
 def test_cli_accepts_zero_one_and_upper_bound_without_changing_global_policy(
     cli_config: Config, local_publish: Mock, count: int, expected: datetime,
@@ -458,7 +478,7 @@ def test_first_ring_exactly_now_is_not_late(
         "alarm", "wake", "--leave", "10am", "--snoozes", "3",
     ])
     assert result.exit_code == 0, result.output
-    assert "09:40:30" in result.output
+    assert "09:30:00" in result.output
     local_publish.assert_called_once()
 
 
@@ -466,7 +486,8 @@ def test_first_ring_exactly_now_is_not_late(
 def test_late_first_ring_requires_allow_late_even_with_force(
     cli_config: Config, local_publish: Mock, monkeypatch: pytest.MonkeyPatch, force: bool,
 ) -> None:
-    monkeypatch.setattr(timeutil, "now_nyc", lambda: _nyc(2026, 10, 15, 9, 50))
+    # Already late at 600s per snooze, but not under the former 390s policy.
+    monkeypatch.setattr(timeutil, "now_nyc", lambda: _nyc(2026, 10, 15, 9, 35))
     args = ["alarm", "wake", "--leave", "10am", "--snoozes", "3"]
     if force:
         args += ["--force"]
@@ -480,7 +501,7 @@ def test_late_first_ring_requires_allow_late_even_with_force(
     manual = load_manual(cli_config, ISSUED)
     assert manual is not None
     assert manual.manual_snoozes == 3 and manual.force is force
-    assert "09:40:30" in accepted.output  # original time, not now minus count
+    assert "09:30:00" in accepted.output  # original time, not now minus count
 
 
 @pytest.mark.parametrize("extra,exit_code,error", [
@@ -542,11 +563,11 @@ def test_zero_goes_straight_to_exact_final_ignoring_prep_and_deadline_lead() -> 
 def test_three_accepted_actions_use_exact_intervals_then_final(control: str) -> None:
     state = first_ring()
     for pressed, expected in [
-        (_nyc(2026, 10, 15, 9, 40).replace(second=31),
-         _nyc(2026, 10, 15, 9, 47).replace(second=1)),
-        (_nyc(2026, 10, 15, 9, 47).replace(second=2),
-         _nyc(2026, 10, 15, 9, 53).replace(second=32)),
-        (_nyc(2026, 10, 15, 9, 53).replace(second=33), DEADLINE),
+        (_nyc(2026, 10, 15, 9, 30).replace(second=1),
+         _nyc(2026, 10, 15, 9, 40).replace(second=1)),
+        (_nyc(2026, 10, 15, 9, 40).replace(second=2),
+         _nyc(2026, 10, 15, 9, 50).replace(second=2)),
+        (_nyc(2026, 10, 15, 9, 50).replace(second=3), DEADLINE),
     ]:
         previous = state.snoozes
         inputs = (manual_inputs(stop_pressed_at=pressed) if control == "stop_pressed_at"
@@ -581,7 +602,7 @@ def test_exhausted_budget_cannot_silence_pre_final_ring(control: str) -> None:
 
 def test_one_snooze_and_simultaneous_final_controls_cannot_silence_final() -> None:
     # Deadline wins even when an otherwise fresh stop/snooze arrives on that tick.
-    wake = _nyc(2026, 10, 15, 9, 53).replace(second=30)
+    wake = _nyc(2026, 10, 15, 9, 50)
     state = first_ring(1, wake=wake)
     pressed = wake + timedelta(seconds=1)
     inputs = manual_inputs(1, wake=wake)
@@ -613,9 +634,9 @@ def test_only_accepted_new_actions_count_not_stale_duplicate_or_auto_timeout() -
                           manual_inputs(snooze_pressed_at=pressed), SETTINGS)
     assert state.snoozes == 1 and state.mode == "ringing" and actions == []
     # With a long enough window, the 15-minute timeout is not a user action.
-    long_wake = _nyc(2026, 10, 15, 8, 42)
+    long_wake = _nyc(2026, 10, 15, 8)
     long_state = first_ring(12, wake=long_wake)
-    long_state, _ = step(long_state, _nyc(2026, 10, 15, 8, 57),
+    long_state, _ = step(long_state, _nyc(2026, 10, 15, 8, 15),
                          manual_inputs(12, wake=long_wake), SETTINGS)
     assert long_state.snoozes == 0
 
@@ -626,9 +647,9 @@ def test_explicit_snooze_ignores_global_interval_and_prep_but_caps_at_exact_dead
         SETTINGS.window, snooze=timedelta(minutes=9), deadline_lead=timedelta(minutes=5),
     ))
     state = first_ring()
-    early = _nyc(2026, 10, 15, 9, 41)
+    early = _nyc(2026, 10, 15, 9, 31)
     state, _ = step(state, early, manual_inputs(snooze_pressed_at=early), settings)
-    assert state.snooze_until == _nyc(2026, 10, 15, 9, 47).replace(second=30)
+    assert state.snooze_until == _nyc(2026, 10, 15, 9, 41)
     state, _ = step(state, state.snooze_until, manual_inputs(), settings)
     pressed = _nyc(2026, 10, 15, 9, 57)
     state, _ = step(state, pressed, manual_inputs(
@@ -652,7 +673,7 @@ def test_restart_keeps_pending_and_consumed_budget_and_does_not_accept_republish
     cache.save(state)
     restored = cache.load()
     assert restored.manual_snoozes == 3 and restored.snoozes == 1
-    assert restored.snooze_until == _nyc(2026, 10, 15, 9, 47).replace(second=1)
+    assert restored.snooze_until == _nyc(2026, 10, 15, 9, 40).replace(second=1)
     player = FakePlayer()
     clock = [restored.snooze_until]
     daemon = AlarmDaemon(lambda: Inputs(ha_ok=False), player, cache, SETTINGS,
@@ -667,7 +688,7 @@ def test_restart_keeps_pending_and_consumed_budget_and_does_not_accept_republish
     daemon.reader = lambda: manual_inputs(snooze_pressed_at=clock[0])
     daemon.run_once()
     assert daemon.state.snoozes == 2
-    assert daemon.state.snooze_until == _nyc(2026, 10, 15, 9, 53).replace(second=32)
+    assert daemon.state.snooze_until == _nyc(2026, 10, 15, 9, 50).replace(second=2)
 
 
 @pytest.mark.parametrize("count,wake,phase", [(0, DEADLINE, "final"), (3, FIRST, "window")])
@@ -724,6 +745,9 @@ def test_old_window_cache_without_manual_fields_keeps_unlimited_policy(tmp_path:
     }))
     restored = cache.load()
     assert restored.manual_snoozes is None and restored.pending_manual_snoozes is None
+    assert SETTINGS.window is not None
+    settings = replace(SETTINGS, window=replace(SETTINGS.window, snooze=timedelta(minutes=9)))
     now = _nyc(2026, 10, 15, 9, 1)
-    state, actions = step(restored, now, Inputs(ha_ok=False, snooze_pressed_at=now), SETTINGS)
+    state, actions = step(restored, now, Inputs(ha_ok=False, snooze_pressed_at=now), settings)
     assert state.snoozes == 5 and kinds(actions) == ["stop:snooze", "state:snoozed"]
+    assert state.snooze_until == _nyc(2026, 10, 15, 9, 10)

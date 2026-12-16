@@ -78,16 +78,16 @@ scripts/alarm-wake.sh --leave 9:30am --date 2026-11-06
 scripts/alarm-wake.sh --clear
 ```
 
-With a 60-minute first-alarm lead, departure at 09:00 means lights at 07:50,
-first alarm at 08:00, and final alarm at 09:00. The departure is used directly:
+With a 40-minute first-alarm lead, departure at 09:00 means lights at 08:10,
+first alarm at 08:20, and final alarm at 09:00. The departure is used directly:
 no extra travel or safety buffer is subtracted. This is the normal commute wake
 window: configured snoozes before departure and desktop-only dismissal of the
 final alarm. Wake windows must be enabled.
 
 For an explicit snooze count, interpret the requested time as the **final
 deadline**, and pass `--snoozes N` (integer **0–12**, inclusive). Each accepted
-snooze is at most **390 seconds (6 minutes 30 seconds)**, clamped to the final
-deadline. First ring is `final deadline − N × 390 seconds`, using elapsed time
+snooze is at most **600 seconds (10 minutes)**, clamped to the final
+deadline. First ring is `final deadline − N × 600 seconds`, using elapsed time
 across DST and retaining seconds. For example:
 
 ```sh
@@ -95,8 +95,8 @@ scripts/alarm-wake.sh --leave 10:00 --snoozes 3
 scripts/alarm-wake.sh --leave 10:00 --snoozes 0
 ```
 
-The first command selects first ring **09:40:30**, with immediate-action snooze
-targets **09:47:00**, **09:53:30**, and **10:00:00**. The second rings directly
+The first command selects first ring **09:30:00**, with immediate-action snooze
+targets **09:40:00**, **09:50:00**, and **10:00:00**. The second rings directly
 in the final phase at **10:00:00**. Delayed responses may allow fewer full
 snoozes; the deadline never moves. Exhausted snoozes cannot silence another ring.
 

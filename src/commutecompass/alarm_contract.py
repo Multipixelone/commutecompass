@@ -30,7 +30,7 @@ from typing import Literal
 
 SCHEDULE_VERSION = 1
 MAX_SNAPSHOT_LENGTH = 255
-MANUAL_SNOOZE_SECONDS = 390
+MANUAL_SNOOZE_SECONDS = 600
 MAX_MANUAL_SNOOZES = 12
 DEFAULT_FIRST_LEAD_SECONDS = 37 * 60  # 2220: approved window first-alarm lead
 STATUS_MIN_FRESHNESS_SECONDS = 90
@@ -116,7 +116,9 @@ def _validate(s: ScheduleSnapshot, first_lead_seconds: int) -> None:
         if s.deadline_at.astimezone(UTC) - s.wake_at.astimezone(UTC) != timedelta(
             seconds=count * MANUAL_SNOOZE_SECONDS
         ):
-            raise ScheduleError("manual wake must equal deadline minus snoozes * 390s")
+            raise ScheduleError(
+                f"manual wake must equal deadline minus snoozes * {MANUAL_SNOOZE_SECONDS}s"
+            )
     elif s.kind == "none":
         if s.wake_at is not None or s.deadline_at is not None or s.next_prep_at is not None:
             raise ScheduleError("kind 'none' requires null wake_at, deadline_at, next_prep_at")

@@ -10,7 +10,7 @@ This is not a deployment or live-device claim. The later
 [explicit manual-snooze budget](#explicit-manual-snooze-budget) is a separate
 extension: its final validation and coordinated infra/HA integration are pending.
 Do not apply the earlier pass to the manual extension; see the
-[current source checkpoint](alarm-verification.md#explicit-manual-snoozes-2026-11-07-validation-pending).
+[current source checkpoint](alarm-verification.md#explicit-manual-snoozes).
 
 ## Decisions (from grilling session)
 
@@ -272,7 +272,7 @@ file. See the [allowlist reference](../skills/commutecompass/references/config-a
 Without `--snoozes`, manual `alarm wake --leave X` retains configured behavior:
 no prep advance is subtracted from X; with deadline lead zero, its first ring
 is X minus the first lead and its final is X. An explicit count instead uses
-[the fixed 390-second manual geometry](#explicit-manual-snooze-budget), with final
+[the fixed 600-second manual geometry](#explicit-manual-snooze-budget), with final
 exactly X even when the global deadline lead is nonzero. Manual/calendar conflict
 selection compares X to the calendar's effective final; an earlier calendar
 deadline wins unless `--force` selects manual. Fallback
@@ -370,7 +370,7 @@ finals ignore that global lead.
 A configured calendar/fallback or uncounted manual window requires an enabled
 daemon window and a published wake matching
 `deadline_at - first_alarm_lead_minutes` exactly. An explicit manual policy uses
-`deadline_at - snoozes * 390 seconds` instead, including equal instants for zero;
+`deadline_at - snoozes * 600 seconds` instead, including equal instants for zero;
 its validated policy must travel with the pair. Enabled fallback publications
 supply the configured first-lead pair and use the **same window lifecycle** as
 calendar wakes.
@@ -423,9 +423,11 @@ explicit skip/clear. A connected HA is not a substitute for an activity monitor.
 
 ## Explicit manual-snooze budget
 
-This is the agreed per-manual extension, separate from the shared advance and
-existing global 6-minute-30-second default. See the
-[source/validation checkpoint](alarm-verification.md#explicit-manual-snoozes-2026-11-07-validation-pending)
+The revised contract uses **10 minutes (600 seconds)** per explicit snooze.
+It does not change the shared advance or the ordinary 6-minute-30-second defaults.
+[Coordinate the interval change with HA](alarm-ha-contract.md#changing-the-manual-interval)
+before using nonzero counts. See the
+[source/validation checkpoint](alarm-verification.md#explicit-manual-snoozes)
 before relying on it. The HA changes below are **required integration work**, not
 configuration supplied or activated by this repository.
 
@@ -450,7 +452,7 @@ existing intent without pushing to HA, but can still contact planning providers.
   occurrence. DST gaps are rejected; repeated-hour choices use absolute future
   instants. Lead arithmetic uses elapsed UTC seconds.
 - `--snoozes N` accepts integers **0–12**. For final F, first W is
-  **F − N × 390 seconds**. Shared prep advance, global first lead, global
+  **F − N × 600 seconds**. Shared prep advance, global first lead, global
   deadline lead and configured snooze duration do not change this explicit
   geometry or final. **N=0 means final-only**, with W=F.
 - Omitting `--snoozes` retains the configured manual-window behavior; omission
@@ -475,19 +477,18 @@ manual wins:
 
 | Instant | NYC time |
 |---|---|
-| Lights begin, with the existing ten-minute fade lead | 09:30:30 |
-| First ring, F − 3 × 390 seconds | 09:40:30 |
-| First prompt accepted snooze target | 09:47:00 |
-| Second prompt accepted snooze target | 09:53:30 |
+| Lights begin, with the existing ten-minute fade lead | 09:20:00 |
+| First ring, F − 3 × 600 seconds | 09:30:00 |
+| First prompt accepted snooze target | 09:40:00 |
+| Second prompt accepted snooze target | 09:50:00 |
 | Third prompt accepted snooze target / final | 10:00:00 |
 
-These are nominal targets assuming prompt snooze actions, not scheduled
-automatic rings or a promise of exact audible wall-clock execution. An accepted
-snooze targets `min(daemon now + 390 seconds, F)`; its control timestamp must be
-newer than ring start and the previously accepted control. For example, a first
-action accepted at 09:40:31 targets 09:47:01. Poll observation and delayed actions
-can affect re-ring timing, but cannot postpone final. Preserve 09:40:**30** in
-publication, parsing and lighting; do not round to 09:40 or 09:41.
+These are nominal targets assuming prompt snooze actions, not automatic rings.
+An accepted snooze targets `min(daemon now + 600 seconds, F)`; its control
+timestamp must be newer than ring start and the previously accepted control.
+For example, a first action accepted at 09:30:31 targets 09:40:31, not 09:40:00.
+An action accepted at 09:52:00 targets 10:00:00, not 10:02:00. Polling and
+response delays can affect re-ring timing, but cannot postpone final.
 With N=0 there is no preliminary ring; lights still use the existing fade lead
 before the published final-only wake, once.
 
@@ -499,7 +500,7 @@ The explicit count is a **budget of accepted user actions**, not a ring counter:
   ringing session actually accepts a snooze. Stop is not dismissal. Duplicate
   delivery, actions during an existing snooze, rejected/exhausted actions and
   automatic ring timeouts must not spend units.
-- Accepted snooze uses the fixed 390-second interval capped at final. Explicit
+- Accepted snooze uses the fixed 600-second interval capped at final. Explicit
   manual rings ignore automatic ring timeouts: timeout neither spends a unit
   nor silences audio. When exhausted, another button press must also leave audio
   ringing. Calendar/fallback timeout auto-snoozes remain unchanged.
@@ -539,14 +540,15 @@ pairs or final-only wakes.
    schedule-consuming helper/script/sensor for `kind = manual` and the appended
    integer `snoozes`. Keep original v1 strings unchanged, the single atomic
    commit, exact readback, canonical ordering and ≤255 limit. Validate manual
-   geometry with N × 390, not the configured calendar lead. Carry exact seconds
+   geometry with N × 600 seconds, not the configured calendar lead. Carry exact seconds
    through next-alarm selection, compatibility mirrors and phone/fallback
    consumers; invalid v1 remains no new information, never legacy fallback.
 2. **`modules/iot/commutecompass-wake-window.nix`:** accept the legacy
    `manual_snoozes` service field, provision the restored JSON policy helper and
    validate its exact wake/deadline pair. Clear stale policy on ordinary
    publications. Teach window/lighting eligibility about manual geometry and
-   N=0; the old fixed 60-minute check cannot admit these pairs. Fade from
+   N=0. A fixed 60-minute check rejects most counts and cannot distinguish
+   N=6 from a configured 60-minute window. Fade from
    **published first wake minus the existing fade lead**, reaching full warm at
    that wake. Apply the fade lead once, no prep/global lead again, and do not
    derive lights from `next_prep_at`.
@@ -557,11 +559,11 @@ pairs or final-only wakes.
    encrypted; no personal values are needed for this integration.
 4. **Offline validation first:** render/evaluate the affected HA configuration
    and run native-template/runtime cases for both publication contracts,
-   09:40:30 preservation, N=0/3/12, malformed/mismatched policy, old helpers,
+   09:20 lights / 09:30 first / 10:00 final for N=3, N=0/12, mismatched policy,
    partial writes and restart restoration. Include producer → HA selection →
    lighting timing → fake daemon budget/final tests. Text matching a YAML/Jinja
    block is not a runtime pass. The
-   [verification matrix](alarm-verification.md#explicit-manual-snoozes-2026-11-07-validation-pending)
+   [verification matrix](alarm-verification.md#explicit-manual-snoozes)
    separates these requirements from historical results.
 
 No live API calls, infra edits, deployment, service restart or playback are
@@ -599,9 +601,10 @@ The common completion/notification requirements remain:
   `input_boolean.morning_meds_taken` is off; its action toggles it once, never
   toggles it back on repeated/stale taps. Clear the notification on the
   `window_done` completion event. Notification actions do not bypass final-phase rules.
-- HA stop maps to the same 6-minute-30-second capped snooze **before final**,
-  subject to any explicit manual budget, and is **ignored in final**. Do not
-  wire it to unconditional final dismissal or bypass an exhausted budget.
+- **Before final**, HA stop follows the same rules as snooze: 600 seconds
+  for an explicit manual count with budget left, otherwise the configured
+  interval for uncounted windows (default 6 minutes 30 seconds). Cap at final.
+  Ignore stop when the budget is exhausted or final has begun.
 - Leave existing iOS Clock and critical-alert behavior untouched. Whether those
   layers are compatible with the silent intent remains **OPEN: Finn decision**.
 
