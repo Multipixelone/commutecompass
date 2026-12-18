@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 import pytest
 from test_alarm import _config, _nyc, _plan
 
-from commutecompass import alarm, clarification
+from commutecompass import alarm, clarification, cli
+from commutecompass.alarm_state import ManualWake, save_manual
 from commutecompass.config import Config
 from commutecompass.jobs import poll, tomorrow
 from commutecompass.models import Plan
@@ -79,6 +80,34 @@ def test_tomorrow_does_not_consume_warning_for_connected_publisher(
         assert STDOUT_MSG_START not in capsys.readouterr().out.splitlines()
         assert telegram.call_count == (1 if mode == "telegram" else 0)
         assert service.call_count == 3
+
+
+@pytest.mark.parametrize("manual_snoozes", [None, 3], ids=["ordinary", "selected-manual"])
+def test_alarm_publish_keeps_summaries_off_notification_stdout(
+    tmp_path: Path, calendar: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], manual_snoozes: int | None,
+) -> None:
+    cfg = _config(tmp_path, window={"enabled": True})
+    cfg.notify.mode = "stdout"
+    monkeypatch.setattr(cli, "_load_config", lambda _path: cfg)
+    monkeypatch.setattr(alarm, "now_nyc", lambda: _nyc(2026, 10, 14, 20))
+    if manual_snoozes is not None:
+        save_manual(cfg, ManualWake(_nyc(2026, 10, 15, 9), manual_snoozes=manual_snoozes))
+
+    with patch("commutecompass.ha_client.call_service", return_value=True), patch(
+        "commutecompass.alarm.fetch_entity_state", return_value=None,
+    ):
+        cli.cli.main(["alarm", "publish"], standalone_mode=False)
+
+    captured = capsys.readouterr()
+    assert any(line.startswith("Wake:") for line in captured.err.splitlines())
+    assert ("Selected manual:" in captured.err) == (manual_snoozes is not None)
+    # The bridge rejects any line outside a notification frame.
+    lines = captured.out.splitlines()
+    assert len(lines) == 3
+    assert (lines[0], lines[-1]) == (STDOUT_MSG_START, STDOUT_MSG_END)
+    assert lines[1].startswith("Alarm warning:")
+    assert r"cause\=location\_unresolved" in lines[1]
 
 
 def test_poll_defers_in_quiet_hours_and_delivers_observed_question_once(

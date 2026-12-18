@@ -290,6 +290,9 @@ commutecompass alarm on     # or off: HA master switch
 commutecompass alarm daemon
 ```
 
+`alarm publish` writes the wake summary and any manual snooze details to stderr,
+leaving stdout for framed OpenClaw notifications.
+
 HA owns nap capping/warnings, skip auto-reset, and the final next-alarm
 selection. Provision the helpers, scripts and template sensor described in
 [`docs/alarm-design.md`](docs/alarm-design.md): `script.commute_publish_alarm`

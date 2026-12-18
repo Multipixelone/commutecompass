@@ -509,10 +509,12 @@ def alarm_publish(ctx: click.Context, dry_run: bool) -> None:
     """Compute the next morning wake and publish it to HA."""
     cfg = _load_config(ctx.obj["config_path"])
     with nullcontext() if dry_run else _planning(cfg):
-        _alarm_publish_result(cfg, dry_run=dry_run)
+        _alarm_publish_result(cfg, dry_run=dry_run, summary_to_stderr=True)
 
 
-def _alarm_publish_result(cfg: Config, *, dry_run: bool = False) -> None:
+def _alarm_publish_result(
+    cfg: Config, *, dry_run: bool = False, summary_to_stderr: bool = False,
+) -> None:
     from commutecompass.alarm import AlarmConfigError, AlarmError, publish
 
     try:
@@ -525,11 +527,17 @@ def _alarm_publish_result(cfg: Config, *, dry_run: bool = False) -> None:
         sys.exit(EXIT_TRANSIENT)
     nxt = result.next_prep_at.isoformat() if result.next_prep_at else "-"
     suffix = " (dry-run — HA push skipped)" if dry_run else ""
-    click.echo(f"Wake: {result.wake_at.isoformat()} ({result.source}) next_prep_at={nxt}{suffix}")
+    click.echo(
+        f"Wake: {result.wake_at.isoformat()} ({result.source}) next_prep_at={nxt}{suffix}",
+        err=summary_to_stderr,
+    )
     if result.manual_snoozes is not None:
-        click.echo(f"Selected manual: first ring {result.wake_at.isoformat()}, "
-                   f"final {result.deadline_at.isoformat() if result.deadline_at else '-'}, "
-                   f"{result.manual_snoozes} accepted snoozes at {MANUAL_SNOOZE_SECONDS}-second intervals")
+        click.echo(
+            f"Selected manual: first ring {result.wake_at.isoformat()}, "
+            f"final {result.deadline_at.isoformat() if result.deadline_at else '-'}, "
+            f"{result.manual_snoozes} accepted snoozes at {MANUAL_SNOOZE_SECONDS}-second intervals",
+            err=summary_to_stderr,
+        )
     if result.warning:
         click.echo(f"Warning: {result.warning}", err=True)
     if not dry_run and not ok:
