@@ -24,6 +24,10 @@
             pip
             pytest
             pytest-cov
+            jsonschema
+            rfc3339-validator # date-time format is optional in jsonschema
+            types-jsonschema
+            tzdata
             pydantic
             click
             pyyaml
