@@ -139,27 +139,27 @@ def test_replaced_intent_survives_stale_completion(config: Config, same_deadline
 
 
 def test_wake_may_cross_manual_logical_day_boundary(config: Config) -> None:
-    # Logical days begin at 02:00: a one-hour lead crosses into the prior day.
-    deadline = _nyc(hour=2, minute=30)
-    wake = _nyc(hour=1, minute=30)
+    # Logical days begin at 04:00: a one-hour lead crosses into the prior day.
+    deadline = _nyc(hour=4, minute=30)
+    wake = _nyc(hour=3, minute=30)
     save_manual(config, ManualWake(deadline))
-    observed = load_manual(config, _nyc(hour=1))
+    observed = load_manual(config, _nyc(hour=3))
     assert observed is not None
     bind_manual(config, wake, deadline, expected_manual=observed)
     assert clear_manual_for_wake(config, wake)
-    assert load_manual(config, _nyc(hour=1)) is None
+    assert load_manual(config, _nyc(hour=3)) is None
 
 
 @pytest.mark.parametrize("replace_before_bind", [False, True])
-def test_calendar_deadline_across_0200_consumes_only_observed_manual(
+def test_calendar_deadline_across_0400_consumes_only_observed_manual(
     config: Config, replace_before_bind: bool
 ) -> None:
-    # A Nov 6 02:30 event leaves at 01:45, across the logical boundary from
-    # the selected manual 04:00 deadline. Dismiss/skip must consume that intent.
+    # The calendar departure is before 04:00; the chosen manual intent is on
+    # the next logical day. Dismiss/skip must consume only the observed intent.
     manual = ManualWake(_nyc(day=6, hour=4))
-    calendar_deadline = _nyc(day=6, hour=1, minute=45)
-    wake = _nyc(day=6, hour=1)
-    now = _nyc(day=6, hour=0)
+    calendar_deadline = _nyc(day=6, hour=3, minute=45)
+    wake = _nyc(day=6, hour=3)
+    now = _nyc(day=6, hour=2)
     save_manual(config, manual)
     observed = load_manual(config, now)
     assert observed is not None

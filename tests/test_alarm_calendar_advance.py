@@ -418,7 +418,9 @@ def test_fallback_window_crosses_dst_in_absolute_minutes(
     ))
     now = _nyc(2026, month, day, 12) - timedelta(days=1)
     result = compute_wake(cfg, now, _provider({}))
-    assert result.source == "fallback" and result.day == date(2026, month, day)
+    # The early civil fallback still rings at its old instant, but is now
+    # owned by the planning day that began before the transition.
+    assert result.source == "fallback" and result.day == now.date()
     assert result.wake_at.astimezone(UTC) == datetime(2026, month, day, 5, 55, tzinfo=UTC)
     assert result.deadline_at is not None
     assert result.deadline_at.astimezone(UTC) == datetime(2026, month, day, 6, 55, tzinfo=UTC)

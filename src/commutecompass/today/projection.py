@@ -3,12 +3,15 @@
 import re
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from commutecompass.timeutil import logical_day_window
+
+from .evidence import AlarmEvidence, alarm_document, as_utc
+
 _TTL = timedelta(seconds=180)
-_DAY_START = time(4)
 _ZONE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.+-]*(?:/[A-Za-z_][A-Za-z0-9_.+-]*)*")
 
 Mode = Literal["in_person", "remote", "unknown"]
@@ -68,16 +71,7 @@ class _Evidence:
     commitments: tuple[Commitment, ...]
 
 
-def as_utc(value: datetime) -> datetime:
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise ValueError("expected an aware datetime")
-    return value.astimezone(UTC)
-
-
-def _utc_boundary(day: date, zone: ZoneInfo) -> datetime:
-    # Resolve each local 04:00 separately; calendar arithmetic in UTC is wrong
-    # across DST. If 04:00 itself repeats, use its first occurrence consistently.
-    boundary = datetime.combine(day, _DAY_START, zone)
+def _utc_boundary(boundary: datetime, zone: ZoneInfo) -> datetime:
     utc_boundary = as_utc(boundary)
     if utc_boundary.astimezone(zone).replace(tzinfo=None) != boundary.replace(tzinfo=None):
         raise ValueError("waking-day boundary does not exist in this zone")
@@ -93,12 +87,9 @@ def waking_day(now: datetime, timezone: str) -> WakingDay:
         raise ValueError("invalid time zone")
     zone = ZoneInfo(timezone)
     now = as_utc(now)
-    day = now.astimezone(zone).date()
-    start = _utc_boundary(day, zone)
-    if now < start:
-        day -= timedelta(days=1)
-        start = _utc_boundary(day, zone)
-    end = _utc_boundary(day + timedelta(days=1), zone)
+    local_start, local_end = logical_day_window(now, zone=zone)
+    start = _utc_boundary(local_start, zone)
+    end = _utc_boundary(local_end, zone)
     if not start <= now < end:
         raise ValueError("instant is not in waking day")
     return WakingDay(start, end)
@@ -228,7 +219,8 @@ def _timeline(
 
 
 def project_today(
-    now: datetime, timezone: str, sources: Sequence[SourceObservation],
+    now: datetime, timezone: str, sources: Sequence[SourceObservation], *,
+    alarm: AlarmEvidence | None = None,
 ) -> dict[str, object]:
     """Assemble a v1 document without consulting a clock or upstream source.
 
@@ -237,7 +229,6 @@ def project_today(
     """
     now = as_utc(now)
     day = waking_day(now, timezone)
-    unknown = {"state": "unknown", "observed_at": None, "expires_at": None}
     return {
         "version": 1,
         "source": "commutecompass",
@@ -246,12 +237,5 @@ def project_today(
         "timezone": timezone,
         "waking_day": {"start": _timestamp(day.start), "end": _timestamp(day.end)},
         "timeline": _timeline(day, now, sources),
-        "alarm": {
-            "planned": {**unknown, "kind": None, "wake_at": None, "deadline_at": None},
-            "phone": {**unknown, "wake_at": None},
-            "playback": {
-                **unknown, "session_id": None, "ring_id": None,
-                "original_at": None, "checked_at": None,
-            },
-        },
+        "alarm": alarm_document(now, alarm or AlarmEvidence()),
     }

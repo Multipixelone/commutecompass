@@ -349,65 +349,24 @@ def test_today_plans_excludes_tomorrow(tmp_db_path: Path) -> None:
     assert not any(p.event.id == "evt-tomorrow" for p in plans)
 
 
-def test_today_plans_before_2am_includes_0130_as_previous_day(tmp_db_path: Path) -> None:
-    """When now is before 2AM NYC, an event at 01:30 NYC belongs to the previous logical day."""
-    from commutecompass.timeutil import NYC_TZ, logical_day_bounds_nyc
-
-    # Fixed reference: Saturday 2026-05-09 01:30 NYC — logical day is Fri May 8 02:00
-    ref = datetime(2026, 5, 9, 1, 30, tzinfo=NYC_TZ)
-    with patch("commutecompass.timeutil.now_nyc", return_value=ref):
-        _day_start, _day_end = logical_day_bounds_nyc(ref)
-        # Verify our assumption: event at 01:30 today is BEFORE day_start → previous day
-        event_at_0130 = Event(
-            id="evt-0130",
-            calendar_id="cal-001",
-            calendar_name="Test",
-            title="Late Night Rehearsal",
-            start=ref,
-            end=ref + timedelta(hours=2),
-        )
-        plan = Plan(event=event_at_0130, route=None, leave_at=None, prep_at=None)
-
-        store = Store(tmp_db_path)
-        store.init_schema()
-        store.upsert_plan(plan)
-
-        # today_plans() uses logical_day_bounds_nyc() internally — patch there
-        with patch("commutecompass.timeutil.now_nyc", return_value=ref):
-            plans = store.today_plans()
-
-        # The 01:30 event must appear because it falls in the previous logical day
-        assert any(p.event.id == "evt-0130" for p in plans)
-
-
-def test_today_plans_after_2am_includes_0230_as_current_day(tmp_db_path: Path) -> None:
-    """When now is after 2AM NYC, an event at 02:30 NYC belongs to the current logical day."""
-    from commutecompass.timeutil import NYC_TZ, logical_day_bounds_nyc
-
-    # Fixed reference: Saturday 2026-05-09 03:00 NYC — logical day is Sat May 9 02:00
-    ref = datetime(2026, 5, 9, 3, 0, tzinfo=NYC_TZ)
-    with patch("commutecompass.timeutil.now_nyc", return_value=ref):
-        _day_start, _day_end = logical_day_bounds_nyc(ref)
-        # Verify our assumption: event at 02:30 today is AFTER day_start → current day
-        event_at_0230 = Event(
-            id="evt-0230",
-            calendar_id="cal-001",
-            calendar_name="Test",
-            title="Early Morning Call",
-            start=ref.replace(hour=2, minute=30),
-            end=ref.replace(hour=4, minute=30),
-        )
-        plan = Plan(event=event_at_0230, route=None, leave_at=None, prep_at=None)
-
-        store = Store(tmp_db_path)
-        store.init_schema()
-        store.upsert_plan(plan)
-
-        with patch("commutecompass.timeutil.now_nyc", return_value=ref):
-            plans = store.today_plans()
-
-        # The 02:30 event must appear because it falls in the current logical day
-        assert any(p.event.id == "evt-0230" for p in plans)
+def test_today_plans_rolls_at_0400_not_0200(tmp_db_path: Path) -> None:
+    """Persisted events between 02:00 and 04:00 still belong to the prior day."""
+    store = Store(tmp_db_path)
+    store.init_schema()
+    for event_id, start in (
+        ("late", datetime(2026, 5, 9, 1, 30, tzinfo=NYC_TZ)),
+        ("early", datetime(2026, 5, 9, 2, 30, tzinfo=NYC_TZ)),
+        ("new-day", datetime(2026, 5, 9, 4, tzinfo=NYC_TZ)),
+    ):
+        store.upsert_plan(Plan(event=Event(
+            id=event_id, calendar_id="cal-001", calendar_name="Test", title="Synthetic event",
+            start=start, end=start + timedelta(minutes=15),
+        )))
+    with patch("commutecompass.timeutil.now_nyc") as clock:
+        clock.return_value = datetime(2026, 5, 9, 3, 59, tzinfo=NYC_TZ)
+        assert [plan.event.id for plan in store.today_plans()] == ["late", "early"]
+        clock.return_value = datetime(2026, 5, 9, 4, tzinfo=NYC_TZ)
+        assert [plan.event.id for plan in store.today_plans()] == ["new-day"]
 
 
 def test_delete_old_plans(tmp_db_path: Path) -> None:
@@ -1586,16 +1545,17 @@ def test_day_views_compare_instants_include_both_folds_and_break_ties(
     monkeypatch.setattr(timeutil, "now_nyc", lambda: now)
     store = Store(tmp_db_path)
     store.init_schema()
+    # Local 04:00 is 08:00Z before the fall-back and 09:00Z after it.
     # Insert ties backwards; expected order is instant then stable public ID.
     cases = [
-        ("outside-before", datetime.fromisoformat("2026-10-31T05:59:59.999999+00:00")),
-        ("start", datetime.fromisoformat("2026-10-31T06:00:00+00:00")),
+        ("outside-before", datetime.fromisoformat("2026-10-31T07:59:59.999999+00:00")),
+        ("start", datetime.fromisoformat("2026-10-31T08:00:00+00:00")),
         ("tie-b", datetime.fromisoformat("2026-10-31T09:00:00-04:00")),
         ("tie-a", datetime.fromisoformat("2026-10-31T13:00:00+00:00")),
         ("fold-first", datetime(2026, 11, 1, 1, 30, tzinfo=NYC_TZ, fold=0)),
         ("fold-second", datetime(2026, 11, 1, 1, 15, tzinfo=NYC_TZ, fold=1)),
-        ("last", datetime.fromisoformat("2026-11-01T06:59:59.999999+00:00")),
-        ("outside-end", datetime.fromisoformat("2026-11-01T07:00:00+00:00")),
+        ("last", datetime.fromisoformat("2026-11-01T08:59:59.999999+00:00")),
+        ("outside-end", datetime.fromisoformat("2026-11-01T09:00:00+00:00")),
     ]
     for identity, instant in cases:
         event = Event(id=identity, calendar_id="cal", calendar_name="Test", title=identity,

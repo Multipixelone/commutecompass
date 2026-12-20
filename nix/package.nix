@@ -23,6 +23,9 @@ python3Packages.buildPythonApplication rec {
     rapidfuzz
     tomli
     tomlkit
+    jsonschema
+    rfc3339-validator
+    tzdata
   ];
 
   # patchShebangs silently no-ops here: strictDeps=1 puts it in --host mode,

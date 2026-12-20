@@ -129,7 +129,10 @@ def test_custom_fallback_time(tmp_path: Path) -> None:
 
 def test_elapsed_early_tomorrow_wake_searches_third_day(tmp_path: Path) -> None:
     cfg = _config(tmp_path, wake_lead_minutes=180)
-    early = _plan(datetime(2026, 10, 16, 2, 30, tzinfo=NYC_TZ))
+    # A 04:30 start is tomorrow; a long lead puts its only wake in the past.
+    early = _plan(_nyc(2026, 10, 16, 2, 30))
+    early.event.start = _nyc(2026, 10, 16, 4, 30)
+    early.event.end = _nyc(2026, 10, 16, 5, 30)
     seen: list[date] = []
 
     def provider(day_start: datetime) -> list[Plan]:
@@ -145,7 +148,10 @@ def test_elapsed_early_tomorrow_wake_searches_third_day(tmp_path: Path) -> None:
 
 def test_extended_wake_horizon_incomplete_planning_uses_safety_fallback(tmp_path: Path) -> None:
     cfg = _config(tmp_path, wake_lead_minutes=180)
-    early = _plan(datetime(2026, 10, 16, 2, 30, tzinfo=NYC_TZ))
+    # A 04:30 start is tomorrow; a long lead puts its only wake in the past.
+    early = _plan(_nyc(2026, 10, 16, 2, 30))
+    early.event.start = _nyc(2026, 10, 16, 4, 30)
+    early.event.end = _nyc(2026, 10, 16, 5, 30)
     incomplete = _plan(datetime(2026, 10, 17, 9, tzinfo=NYC_TZ), error="unresolved")
 
     def provider(day_start: datetime) -> list[Plan]:
@@ -286,6 +292,25 @@ def _commute_plan(depart: datetime, *, buffer: int = 13, prep: int = 20) -> Plan
     })
 
 
+def test_early_fallback_does_not_mask_cross_boundary_commute(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, fallback_time="03:45")
+    cfg.alarm.window.prep_advance_minutes = 10
+    plan = _commute_plan(_nyc(2026, 10, 16, 3, 33))
+    plan.event.start = _nyc(2026, 10, 16, 4, 15)
+    plan.event.end = _nyc(2026, 10, 16, 5, 15)
+    assert plan.leave_at == _nyc(2026, 10, 16, 3, 20)
+
+    result = compute_wake(cfg, _nyc(2026, 10, 15, 22, 30),
+                          _provider({date(2026, 10, 16): [plan]}))
+
+    assert result.warning is None and result.source == "calendar"
+    assert result.day == date(2026, 10, 16)
+    assert result.plan is not None and result.plan.event.id == plan.event.id
+    assert result.deadline_at == datetime(2026, 10, 16, 7, 10, tzinfo=UTC)
+    assert result.wake_at == datetime(2026, 10, 16, 6, 33, tzinfo=UTC)
+    assert result.next_prep_at == datetime(2026, 10, 16, 6, 43, tzinfo=UTC)
+
+
 def test_window_wake_is_leave_deadline_minus_first_lead(tmp_path: Path) -> None:
     cfg = _config(tmp_path, wake_lead_minutes=7)
     depart = _nyc(2026, 10, 15, 9, 0)
@@ -394,7 +419,7 @@ def test_window_wake_across_dst_fall_back(tmp_path: Path) -> None:
     depart = datetime(2026, 11, 1, 7, 10, tzinfo=UTC).astimezone(NYC_TZ)  # 02:10 EST
     r = compute_wake(
         cfg, datetime(2026, 11, 1, 5, 0, tzinfo=UTC),  # 01:00 EDT, logical Oct 31
-        _provider({date(2026, 11, 1): [_commute_plan(depart)]}),
+        _provider({date(2026, 10, 31): [_commute_plan(depart)]}),  # Event starts at 02:37 EST.
     )
     assert r.deadline_at == depart - timedelta(minutes=13)
     assert r.wake_at.astimezone(UTC) == datetime(2026, 11, 1, 6, 20, tzinfo=UTC)
@@ -558,10 +583,13 @@ def test_calendar_failure_is_not_empty_day(tmp_path: Path) -> None:
 
 def test_elapsed_tomorrow_wake_publishes_following_day(tmp_path: Path) -> None:
     cfg = _config(tmp_path, wake_lead_minutes=180)
+    early = _plan(_nyc(2026, 10, 16, 3))
+    early.event.start = _nyc(2026, 10, 16, 4, 30)
+    early.event.end = _nyc(2026, 10, 16, 5, 30)
     with patch("commutecompass.ha_client.call_service", return_value=True) as cs:
         result = publish(
             cfg, now=_nyc(2026, 10, 16, 1, 30),
-            plans_for_day=_provider({date(2026, 10, 16): [_plan(_nyc(2026, 10, 16, 3))]}),
+            plans_for_day=_provider({date(2026, 10, 16): [early]}),
         )
     assert result[0].wake_at == _nyc(2026, 10, 17, 11, 23)
     cs.assert_called_once()

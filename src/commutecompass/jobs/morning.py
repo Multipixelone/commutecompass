@@ -1,8 +1,8 @@
 """Morning digest job.
 
 Sequence (§6.14):
-1. Compute [start, end) window: logical day 02:00 to next-day 02:00 NYC
-2. Fetch calendar events via calendar_client
+1. Compute [start, end) window: logical day 04:00 to next-day 04:00 NYC
+2. Fetch appointments and look ahead for preparation that crosses the next edge
 3. For each event: plan = plan_event(...); store.upsert_plan(plan)
 4. Cancel stale pings for events that no longer exist
 5. For each plan with non-None leave_at: schedule prep + leave pings
@@ -15,11 +15,11 @@ Sequence (§6.14):
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from commutecompass.calendar_client import AuthError, CalendarClient
+from commutecompass.calendar_client import AuthError, CalendarClient, calendar_occurrences
 from commutecompass.clarification_delivery import observe_window
 from commutecompass.config import Config
 from commutecompass.format import format_digest
@@ -27,7 +27,7 @@ from commutecompass.mta import fetch_alerts
 from commutecompass.notify import build_notifier
 from commutecompass.planner import plan_event
 from commutecompass.store import Store
-from commutecompass.timeutil import logical_day_bounds_nyc, now_nyc
+from commutecompass.timeutil import logical_day_window, now_nyc
 from commutecompass.venues import VenueRegistry
 
 if TYPE_CHECKING:
@@ -51,49 +51,83 @@ def run(config: Config) -> None:
         config: Validated application configuration.
     """
     _now = now_nyc()
-    today_start, _ = logical_day_bounds_nyc(_now)
-    # Calendar timeMax is exclusive. Do not subtract a wall-time microsecond:
-    # on fall-back day that loses the entire second 01:00 hour.
-    today_end = today_start + timedelta(days=1)
+    today_start, today_end = logical_day_window(_now)
+    _, lookahead_end = logical_day_window(today_end)
+    start_utc, end_utc, lookahead_utc = (at.astimezone(UTC) for at in (
+        today_start, today_end, lookahead_end,
+    ))
 
-    # Snapshot before any calendar I/O: a delayed response cannot bless a
-    # concurrently inserted/replaced plan as the expected version for deletion
-    # or update. No database lock is held across network calls.
+    # Snapshot both start-owner days before I/O. Later reads could mistake a
+    # concurrently inserted/replaced plan for the expected generation.
     store = Store(config.paths.db_path)
     store.init_schema()
-    existing_today = store.today_plans()
-    expected_plans = {plan.event.id: plan for plan in existing_today}
+    expected_plans = {plan.event.id: plan for plan in store.plans_in_window(
+        today_start, lookahead_end, include_overlaps=True,
+    )}
+    # Even an orphaned reminder is an existing generation, not authority to
+    # replace it when the secondary range is unavailable.
+    with store._connect() as conn:
+        existing_reminder_ids = {row[0] for row in conn.execute(
+            "SELECT DISTINCT event_id FROM pings WHERE retired = 0",
+        )}
 
     # ── 1. Fetch today's calendar events ─────────────────────────────────────
     calendar_client = CalendarClient(
         client_secret_json=config.google_oauth_client_secret_json,
         token_path=config.paths.oauth_token_path,
+        require_complete=True,
     )
-    events: list[Event] = []
+    calendars = [CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled)
+                 for cal in config.calendars]
+    events: dict[tuple[str, str], Event] = {}
+    lookahead: dict[tuple[str, str], Event] = {}
     auth_failed = False
     calendar_available = False
+    lookahead_available = False
     fetched_at = now_nyc()
     try:
-        events = calendar_client.fetch_events(
-            calendars=[
-                CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled)
-                for cal in config.calendars
-            ],
-            start=today_start,
-            end=today_end,
-        )
+        batch = calendar_client.fetch_events(calendars=calendars, start=today_start, end=today_end)
+        events = calendar_occurrences([
+            event for event in batch if event.start.astimezone(UTC) < end_utc
+            and start_utc < event.end.astimezone(UTC)
+        ])
         calendar_available = True
     except AuthError as exc:
         # Preserve reminders on failure and surface the required re-auth action.
         logger.error("Calendar auth failed — re-auth needed: %s", exc)
         auth_failed = True
-        events = []
     except Exception as exc:
         logger.error("Failed to fetch calendar events: %s", exc)
-        # An unavailable calendar is not evidence that stored events were removed.
-        events = []
+    if calendar_available:
+        try:
+            batch = calendar_client.fetch_events(
+                calendars=calendars, start=today_end, end=lookahead_end,
+            )
+            # Compare duplicate observations before dropping ongoing appointments.
+            merged = calendar_occurrences([*events.values(), *batch])
+            lookahead = {key: event for key, event in merged.items() if key not in events
+                         and end_utc <= event.start.astimezone(UTC) < lookahead_utc}
+            lookahead_available = True
+        except AuthError as exc:
+            logger.error("Calendar auth failed during preparation lookahead: %s", exc)
+            auth_failed = True
+        except Exception as exc:
+            # The two ranges jointly determine which IDs are safe to reconcile.
+            logger.warning("Failed to fetch preparation lookahead: %s", exc)
 
-    logger.info("morning job: fetched %d events", len(events))
+    # Storage is keyed by bare ID. A cross-calendar collision (including a
+    # stored row from yet another calendar) cannot safely reconcile that ID.
+    calendars_by_id: dict[str, set[str]] = {}
+    for calendar_id, event_id in (*events, *lookahead):
+        calendars_by_id.setdefault(event_id, set()).add(calendar_id)
+        if (stored := expected_plans.get(event_id)) is not None:
+            calendars_by_id[event_id].add(stored.event.calendar_id)
+    ambiguous = {event_id for event_id, ids in calendars_by_id.items() if len(ids) > 1}
+    if ambiguous:
+        logger.warning("morning job: preserving %d ambiguous event IDs", len(ambiguous))
+
+    logger.info("morning job: fetched %d events and %d lookahead candidates",
+                len(events), len(lookahead))
 
     # ── 2. Plan each event ────────────────────────────────────────────────────
 
@@ -142,22 +176,63 @@ def run(config: Config) -> None:
     # Use only pre-fetch expectations, never a later observation that could
     # authorize stale calendar data to overwrite a concurrent replacement.
     plans: list[Plan] = []
-    for event in events:
+    complete = calendar_available and lookahead_available
+    candidates = (*events.values(), *lookahead.values())
+    for event in candidates:
+        expected = expected_plans.get(event.id)
+        if event.id in ambiguous:
+            if expected is not None and expected.event.calendar_id == event.calendar_id:
+                plans.append(expected)
+            continue
+        event_start = event.start.astimezone(UTC)
+        if not complete and (
+            expected is not None or event.id in existing_reminder_ids
+            or not start_utc <= event_start < end_utc or event_start <= _now.astimezone(UTC)
+        ):
+            # A verified new primary start can add reminders. Without the full
+            # lookahead we cannot replace a generation or reconcile an overlap.
+            continue
+        if event_start < start_utc and (
+            expected is None or expected.event.start.astimezone(UTC) == event_start
+        ):
+            # Already under way: display it, but don't plan a new trip from
+            # another day or touch an existing claim just to show the overlap.
+            plans.append(expected or Plan(event=event))
+            continue
         plan = _plan_event_safe(event, config, venue_registry, store, llm_client, ha_zones)
-        if not store.reconcile_morning_plan(plan, _now, expected=expected_plans.get(event.id)):
+        if event_start >= end_utc and not _prepares_before(plan, end_utc):
+            if expected is not None and _prepares_before(expected, end_utc):
+                if plan.error is not None:
+                    plans.append(expected)
+                elif not store.reconcile_morning_plan(plan, _now, expected=expected):
+                    logger.debug("Discarding stale lookahead change for %s", event.id)
+            continue  # Ordinary next-day events are owned by the next run.
+        inherited_prep = (expected is not None and expected.event.start.astimezone(UTC) == event_start
+                          and _prepares_before(expected, start_utc))
+        if not store.reconcile_morning_plan(plan, _now, expected=expected,
+                                            preserve_fired=inherited_prep):
             logger.debug("Discarding stale morning plan for %s", event.id)
         plans.append(plan)
+    plans.sort(key=lambda plan: (plan.event.start.astimezone(UTC), plan.event.id))
 
     logger.info("morning job: planned %d events", len(plans))
 
     # ── 3. Cancel stale pings for events that no longer exist ─────────────────
-    # Only a successful fetch can establish absence; failure must leave all
-    # stored plans and pings (including fired history and retries) untouched.
-    if calendar_available:
-        observe_window(store, plans, today_start, today_end, fetched_at)
-        event_ids_today = {e.id for e in events}
-        for existing_plan in existing_today:
-            if existing_plan.event.id not in event_ids_today:
+    # Only a successful appointment query can establish absence. The next day's
+    # ordinary plans are not owned by this job and are left alone.
+    if complete:
+        if not ambiguous:
+            observe_window(store, plans, today_start, today_end, fetched_at)
+        for existing_plan in expected_plans.values():
+            old_event = existing_plan.event
+            key = (old_event.calendar_id, old_event.id)
+            if old_event.id in ambiguous or key in events or key in lookahead:
+                continue
+            old_start = old_event.start.astimezone(UTC)
+            if (old_start < end_utc and start_utc < old_event.end.astimezone(UTC)) or (
+                lookahead_available and end_utc <= old_start < lookahead_utc
+                and _prepares_before(existing_plan, end_utc)
+            ):
                 store.remove_plan_if_current(existing_plan, _now)
 
     # Per-kind scheduling was committed atomically with each accepted plan above.
@@ -201,10 +276,12 @@ def run(config: Config) -> None:
     ops_notes = _operations_notes(
         plans, all_alerts, auth_failed=auth_failed, poll_stale=poll_stale
     )
+    if ambiguous:
+        ops_notes.append("Some calendar events share an ID; existing reminders were preserved")
     digest = format_digest(
         plans, affecting_alerts,
         operations_notes=ops_notes,
-        calendar_available=calendar_available,
+        calendar_available=complete,
     )
     notifier = build_notifier(config)
     sent = notifier.send(digest)
@@ -236,6 +313,11 @@ def run(config: Config) -> None:
         sent,
         auth_failed,
     )
+
+
+def _prepares_before(plan: Plan, edge: datetime) -> bool:
+    return any(at is not None and at.astimezone(UTC) < edge
+               for at in (plan.prep_at, plan.leave_at))
 
 
 def _poll_heartbeat_stale(store: Store, config: Config, now: datetime) -> bool:

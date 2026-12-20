@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from commutecompass.clarification_delivery import deliver_one
 from commutecompass.config import Config
 from commutecompass.models import Alert, CurrentLocation, PingEntry, Plan, ZoneInfo
-from commutecompass.timeutil import is_within_quiet_hours, now_nyc
+from commutecompass.timeutil import is_within_quiet_hours, logical_day_window, now_nyc
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -172,6 +172,13 @@ def run(
             model=config.opencode_go.model,
         )
 
+    # Pin membership before I/O crosses the cutoff. Due/expiry checks still
+    # use the live clock and are not confined to one planning day.
+    day_start, day_end = logical_day_window(_now_fn())
+
+    def planning_day_plans() -> list[Plan]:
+        return _store.plans_in_window(day_start, day_end, include_overlaps=True)
+
     # ── Phase 0: refresh current location & zones from Home Assistant ─────────
     ha_zones: dict[str, ZoneInfo] = {}
     if config.home_assistant.enabled:
@@ -283,7 +290,7 @@ def run(
             # ledger is forward-looking only; a row already fired stays fired.
             # We claim the ping anyway so the user's intent is recorded (it
             # doesn't re-fire on the next poll); the send is just skipped.
-            if _store.is_muted(ping.event_id):
+            if _store.is_muted(ping.event_id, at=now):
                 logger.info(
                     "Muted event %s — skipping %s ping %s",
                     ping.event_id,
@@ -401,7 +408,7 @@ def run(
             _alerts_cache = (now, url_key, alerts)
 
     # ── Phase 4: process new affecting alerts ─────────────────────────────────
-    today_plans = _store.today_plans()
+    today_plans = planning_day_plans()
     earliest_prep_before = _earliest_prep_at(today_plans)
 
     for plan in today_plans:
@@ -469,6 +476,7 @@ def run(
                           if new_plan.route is not None else None)
                 outcome = _store.reconcile_poll_replan(
                     plan, new_plan, now, alert_notification=intent,
+                    notification_day_start=day_start,
                 )
                 if outcome is None:
                     _store.finish_alert_processing(
@@ -499,7 +507,7 @@ def run(
         from commutecompass.format import format_location_update
 
         window_seconds = config.home_assistant.replan_window_minutes * 60
-        for plan in _store.today_plans():
+        for plan in planning_day_plans():
             now = _now_fn()
             if plan.event.start.astimezone(UTC) <= now.astimezone(UTC):
                 continue
@@ -546,14 +554,17 @@ def run(
     # Only successful publishes advance the heartbeat; uncertainty leaves HA's
     # existing wake intact and the next poll retries.
     if config.alarm.enabled:
-        earliest_prep_after = _earliest_prep_at(_store.today_plans())
+        earliest_prep_after = _earliest_prep_at(planning_day_plans())
         publish_now = _now_fn()
         last_publish = _store.get_job_heartbeat("alarm_publish")
         refresh_due = (
             last_publish is None
             or publish_now.astimezone(UTC) - last_publish.astimezone(UTC) >= timedelta(minutes=15)
         )
-        if refresh_due or earliest_prep_after != earliest_prep_before:
+        if ((refresh_due or earliest_prep_after != earliest_prep_before)
+                and publish_now.astimezone(UTC) < day_end.astimezone(UTC)):
+            # The next poll refreshes the new day; don't publish from a trigger
+            # computed against the old day's plans with the new day's clock.
             from commutecompass.alarm import publish_safe
 
             publish_safe(config, store=_store, now=publish_now)

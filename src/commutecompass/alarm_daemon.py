@@ -62,7 +62,7 @@ from commutecompass.alarm_contract import (
     parse_schedule,
     validate_manual_snoozes,
 )
-from commutecompass.timeutil import now_nyc, to_nyc
+from commutecompass.timeutil import logical_day_window, now_nyc, to_nyc
 
 if TYPE_CHECKING:
     from commutecompass.bedroom_lighting import BedroomLightingTransport
@@ -641,15 +641,16 @@ def _cancelled(
     helper = inputs.nap_at if kind == "nap" else inputs.wake_at
     # A publication owns pending scheduling, not an already active wake.
     # Explicit skip (above), clear and master-off still end active sessions.
-    # Retain next-day rollover protection for cached elapsed pending wakes too.
-    if (
-        kind == "wake"
-        and helper is not None
-        and (preserve_active_wake or (
-            preserve_rollover and to_nyc(helper).date() > to_nyc(instant).date()
-        ))
-    ):
-        return False
+    # A day rollover can supply the next wake before a cached elapsed wake
+    # has recovered. Keep civil rollover compatibility and cover 04:00 too.
+    if kind == "wake" and helper is not None:
+        if preserve_active_wake:
+            return False
+        if preserve_rollover and (
+            to_nyc(helper).date() > to_nyc(instant).date()
+            or logical_day_window(helper)[0] > logical_day_window(instant)[0]
+        ):
+            return False
     return known and (helper is None or _key(helper) != _key(instant))
 
 

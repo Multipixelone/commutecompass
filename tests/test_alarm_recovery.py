@@ -11,10 +11,19 @@ from unittest.mock import Mock, patch
 
 import pytest
 from test_alarm import _commute_plan, _config, _nyc, _plan, _provider
+from test_alarm_daemon import FakePlayer
 
 from commutecompass.alarm import AlarmError, WakeResult, compute_wake, publish, wake_for_day
-from commutecompass.alarm_state import ManualWake, save_last_publish, save_manual
+from commutecompass.alarm_daemon import (
+    AlarmCache,
+    AlarmDaemon,
+    Inputs,
+    Settings,
+    inputs_from_states,
+)
+from commutecompass.alarm_state import ManualWake, load_last_publish, save_last_publish, save_manual
 from commutecompass.config import Config
+from commutecompass.jobs.poll import run as poll_run
 from commutecompass.models import Plan
 from commutecompass.notify import STDOUT_MSG_END, STDOUT_MSG_START
 from commutecompass.store import Store
@@ -99,7 +108,7 @@ def test_historical_uncertainty_and_elapsed_imminent_leave_are_not_degraded(
 
 
 def test_generic_alarm_error_is_not_misclassified(tmp_path: Path) -> None:
-    with patch("commutecompass.alarm.wake_for_day", side_effect=AlarmError("SYNTHETIC_PRIVATE_DETAIL")):
+    with patch("commutecompass.alarm._day_candidates", side_effect=AlarmError("SYNTHETIC_PRIVATE_DETAIL")):
         result = compute_wake(_config(tmp_path), _nyc(2026, 10, 15, 5), _provider({}))
     assert result.warning == (
         "Alarm planning incomplete; degraded computation"
@@ -143,13 +152,157 @@ def test_midnight_overlap_owned_by_start_logical_day(tmp_path: Path) -> None:
 @pytest.mark.parametrize("virtual", [False, True])
 def test_start_membership_not_prep_membership(tmp_path: Path, virtual: bool) -> None:
     cfg = _config(tmp_path)
-    plan = _plan(_nyc(2026, 10, 16, 1, 30))
+    plan = _plan(_nyc(2026, 10, 16, 3, 30))  # Prep precedes the 04:00 ownership edge.
     plan.event.virtual = virtual
-    plan.event.start = _nyc(2026, 10, 16, 2, 30)
     result = compute_wake(cfg, _nyc(2026, 10, 15, 23), lambda day: [plan])
     assert result.wake_at == plan.prep_at
     assert result.day == date(2026, 10, 16)
     assert result.warning is None
+
+
+def test_evening_keeps_early_calendar_wake_after_its_logical_day_fallback(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    plan = _plan(_nyc(2026, 10, 16, 2), "Synthetic early call")
+    plan.event.virtual = True  # Civil 03:00 belongs to the preceding planning day.
+    plan.event.end = _nyc(2026, 10, 16, 5)
+
+    def overlapping_provider(day_start: datetime) -> list[Plan]:
+        # Calendar queries can return an event for both days when it overlaps
+        # the boundary; the alarm must select it only for its start-owner.
+        return [plan]
+
+    now = _nyc(2026, 10, 15, 22, 30)  # This logical day's noon fallback has elapsed.
+    result = compute_wake(cfg, now, overlapping_provider)
+    assert result.source == "calendar" and result.warning is None
+    assert result.day == date(2026, 10, 15)
+    assert result.plan is not None and result.plan.event.id == plan.event.id
+    assert result.wake_at.astimezone(UTC) == datetime(2026, 10, 16, 6, tzinfo=UTC)
+    assert result.next_prep_at == result.wake_at
+
+
+def test_elapsed_0100_event_does_not_mask_future_0300_wake(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    elapsed = _plan(_nyc(2026, 10, 16, 0), "Synthetic 01:00 call")
+    future = _plan(_nyc(2026, 10, 16, 2), "Synthetic 03:00 call")
+    elapsed.event.virtual = future.event.virtual = True
+    provider = _provider({date(2026, 10, 15): [elapsed, future]})
+
+    result = compute_wake(cfg, _nyc(2026, 10, 16, 1, 30), provider)
+
+    assert result.source == "calendar" and result.warning is None
+    assert result.day == date(2026, 10, 15)
+    assert result.plan is not None and result.plan.event.id == future.event.id
+    assert result.wake_at == _nyc(2026, 10, 16, 2)
+    assert result.next_prep_at == result.wake_at
+
+
+@pytest.mark.parametrize("later_event", [False, True], ids=["fallback", "later-appointment"])
+@pytest.mark.parametrize("hour,minute", [(3, 1), (4, 0), (7, 0)], ids=[
+    "after-wake", "at-rollover", "later-morning",
+])
+def test_elapsed_0300_wake_does_not_rearm_same_morning_after_restart(
+    tmp_path: Path, later_event: bool, hour: int, minute: int,
+) -> None:
+    cfg = _config(tmp_path)
+    early = _plan(_nyc(2026, 10, 16, 3), "Synthetic 03:00 call")
+    early.event.start = _nyc(2026, 10, 16, 3)  # Remote call with no advance prep.
+    early.event.end = _nyc(2026, 10, 16, 3, 30)
+    early.event.virtual = True
+    later = _plan(_nyc(2026, 10, 16, 8), "Synthetic later call")
+    later.event.virtual = True
+    provider = _provider({
+        date(2026, 10, 15): [early], date(2026, 10, 16): [later] if later_event else [],
+    })
+    with patch("commutecompass.ha_client.call_service", return_value=True) as service:
+        first, ok = publish(cfg, now=_nyc(2026, 10, 15, 22, 30), plans_for_day=provider)
+    assert ok and first.source == "calendar"
+    assert first.wake_at == _nyc(2026, 10, 16, 3)
+    service.assert_called_once()
+
+    now = _nyc(2026, 10, 16, hour, minute)
+    # Reopen the same durable state with no live HA readback. The elapsed
+    # schedule is evidence, not a future alarm to retain on provider error.
+    restarted = _config(tmp_path)
+    previous = load_last_publish(restarted)
+    assert previous is not None and previous["wake_at"] == first.wake_at.isoformat()
+    result = compute_wake(restarted, now, provider)
+    assert result.warning is None and result.source == "fallback"
+    assert result.wake_at == _nyc(2026, 10, 17, 11, 23)
+    assert result.deadline_at == _nyc(2026, 10, 17, 12)
+    assert load_last_publish(restarted) == previous
+
+
+def test_persisted_early_wake_survives_restart_without_extra_publication(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    published = _nyc(2026, 10, 16, 1, 57)
+    wake = _nyc(2026, 10, 16, 2, 6)
+    final = _nyc(2026, 10, 16, 2, 43)
+    # An existing 02:00 deployment saved this record under the civil date of
+    # the 03:00 shift. The day key can change, not the outstanding alarm.
+    record: dict[str, object] = {
+        "day": "2026-10-16", "source": "calendar", "deadline_source": "calendar",
+        "wake_at": wake.isoformat(), "deadline_at": final.isoformat(),
+    }
+    store = Store(cfg.paths.db_path)
+    store.init_schema()
+    shift = _commute_plan(_nyc(2026, 10, 16, 2, 56))
+    shift.event.start = _nyc(2026, 10, 16, 3)
+    shift.event.end = _nyc(2026, 10, 16, 5)
+    store.upsert_plan(shift)
+    save_last_publish(cfg, record)
+    store.record_job_success("alarm_publish", published)
+    states = {
+        cfg.alarm.wake_utc_entity: {"state": wake.isoformat()},
+        cfg.alarm.window.deadline_utc_entity: {"state": final.isoformat()},
+    }
+    inputs = inputs_from_states(states, cfg.alarm)
+    cache_path = tmp_path / "early-wake.json"
+    settings = Settings.from_config(cfg.alarm)
+    first_player = FakePlayer()
+    first = AlarmDaemon(lambda: inputs, first_player, AlarmCache(cache_path), settings,
+                        clock=lambda: published)
+    first.run_once()  # Persist a real pending window before the old cutoff.
+    assert first_player.events == []
+
+    resumed_at = _nyc(2026, 10, 16, 2, 5)
+    with (
+        patch("commutecompass.timeutil.now_nyc", return_value=resumed_at),
+        patch("commutecompass.ha_client.call_service", return_value=True) as service,
+        patch("commutecompass.jobs.tomorrow.plan_window", return_value=[shift]) as fetch,
+    ):
+        poll_run(
+            cfg, store=Store(cfg.paths.db_path), notifier=Mock(),
+            fetch_alerts_fn=lambda **_: [], ha_fetch_fn=lambda *a, **kw: None,
+            ha_zones_fn=lambda *a, **kw: {}, now_fn=lambda: resumed_at,
+        )
+    fetch.assert_not_called()
+    service.assert_not_called()  # A restart/re-key is not a new schedule or a clear.
+    assert store.get_job_heartbeat("alarm_publish") == published
+    retained = load_last_publish(cfg)
+    assert retained is not None
+    assert retained["wake_at"] == record["wake_at"]
+    assert retained["deadline_at"] == record["deadline_at"]
+
+    player = FakePlayer()
+    handled = Mock(return_value=True)
+    now = wake - timedelta(seconds=1)
+    feed = Inputs(ha_ok=False)
+    restarted = AlarmDaemon(lambda: feed, player, AlarmCache(cache_path), settings,
+                            clock=lambda: now, publish_handled=handled)
+    restarted.run_once()
+    assert restarted.state.pending == wake and restarted.state.pending_deadline == final
+    assert player.events == []
+    handled.assert_not_called()  # A persisted intent is not proof of playback for the backup.
+    now = wake
+    restarted.run_once()
+    assert restarted.state.active == wake and restarted.state.deadline == final
+    assert player.events == ["start"]
+    handled.assert_not_called()  # HA was offline; no success can suppress the backup yet.
+    now += timedelta(seconds=1)
+    feed = inputs
+    restarted.run_once()
+    handled.assert_called_once_with(wake)
+    assert player.events == ["start"]
 
 
 @pytest.mark.parametrize("day", [(2026, 3, 8), (2026, 11, 1)])

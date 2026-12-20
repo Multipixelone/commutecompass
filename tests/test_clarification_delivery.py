@@ -53,7 +53,7 @@ def test_tomorrow_does_not_consume_warning_for_connected_publisher(
         "commutecompass.alarm.fetch_entity_state", return_value=None,
     ), patch("commutecompass.notify.TelegramNotifier.send", return_value=True) as telegram:
         # Tomorrow's stdout goes to the journal, not to the notification relay.
-        tomorrow._publish_alarm_safe(cfg, event_day, [unresolved])
+        tomorrow._publish_alarm_safe(cfg, {event_day.date(): [unresolved]}, now)
         service.assert_called_once()
         capsys.readouterr()
         if mode == "telegram":

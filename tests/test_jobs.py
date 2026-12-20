@@ -52,14 +52,14 @@ def set_logical_day_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[datetime
     return set_clock
 
 
-def test_poll_logical_day_clock_overrides_pre_0200_wall_clock(
+def test_poll_logical_day_clock_overrides_pre_0400_wall_clock(
     store: Store, monkeypatch: pytest.MonkeyPatch,
     set_logical_day_clock: Callable[[datetime], datetime],
 ) -> None:
-    """A daytime poll fixture must not query yesterday when the host is before 02:00."""
+    """A daytime poll fixture must not query yesterday when the host is before 04:00."""
     now = datetime(2026, 5, 12, 12, tzinfo=NYC_TZ)
     plan = refresh_fixture(store, now)
-    monkeypatch.setattr(timeutil, "now_nyc", lambda: now.replace(hour=1, minute=30))
+    monkeypatch.setattr(timeutil, "now_nyc", lambda: now.replace(hour=3, minute=30))
     # Reproduce the mismatch: the real logical-day calculation excludes this plan.
     assert store.today_plans() == []
 
@@ -1108,13 +1108,102 @@ def test_morning_fetch_window_preserves_second_fall_hour_event(
     ), patch("commutecompass.jobs.morning.now_nyc", return_value=now):
         calendar.return_value.fetch_events.side_effect = fetch_events
         morning_run(minimal_config)
-    assert len(windows) == 1
-    assert utc(windows[0][0]) == utc(datetime(2026, 10, 31, 2, tzinfo=NYC_TZ))
-    assert utc(windows[0][1]) == utc(datetime(2026, 11, 1, 2, tzinfo=NYC_TZ))
+    assert [(utc(start), utc(end)) for start, end in windows] == [
+        (datetime.fromisoformat("2026-10-31T08:00:00Z"),
+         datetime.fromisoformat("2026-11-01T09:00:00Z")),
+        (datetime.fromisoformat("2026-11-01T09:00:00Z"),
+         datetime.fromisoformat("2026-11-02T09:00:00Z")),
+    ]
     assert same_plan(store.get_plan(event.id), plan)
     leave = store.get_pending_ping(event.id, "leave")
     assert leave is not None and leave.id == "fold-leave"
     assert utc(leave.fire_at) == utc(plan.leave_at)
+
+
+@pytest.mark.parametrize("starts_before_edge", [True, False], ids=["ongoing", "prep-overlap"])
+def test_morning_and_poll_reconcile_shift_across_0400(
+    minimal_config: Config, monkeypatch: pytest.MonkeyPatch, starts_before_edge: bool,
+) -> None:
+    """A shift or its preparation can overlap 04:00 without duplicating reminders."""
+    now = datetime(2026, 11, 4, 3, 40, tzinfo=NYC_TZ)
+    edge = now.replace(hour=4, minute=0)
+    if starts_before_edge:
+        prep, leave, start = (now.replace(minute=m) for m in (45, 50, 55))
+    else:
+        prep, leave, start = now.replace(minute=55), edge.replace(minute=5), edge.replace(minute=20)
+    event = Event(
+        id="early-shift", calendar_id="test-cal", calendar_name="Test", title="Synthetic shift",
+        start=start, end=now.replace(hour=6, minute=0),
+    )
+    plan = Plan(event=event, prep_at=prep, leave_at=leave)
+    store = Store(minimal_config.paths.db_path)
+    notifier = SpyNotifier()
+    digest_notifier = SpyNotifier()
+    monkeypatch.setattr(timeutil, "now_nyc", lambda: now)
+    monkeypatch.setattr("commutecompass.jobs.morning.now_nyc", lambda: now)
+
+    def fetch_events(*, calendars: object, start: datetime, end: datetime) -> list[Event]:
+        # The calendar returns only appointment overlaps. Its records do not
+        # contain prep times; an old-day-only query misses this next-day start.
+        return [event] if event.start < end and start < event.end else []
+
+    def poll() -> None:
+        poll_run(minimal_config, store=store, fetch_alerts_fn=lambda **_: [],
+                 notifier=cast(TelegramNotifier, notifier), now_fn=lambda: now)
+
+    with (
+        patch("commutecompass.jobs.morning.CalendarClient") as calendar,
+        patch("commutecompass.jobs.morning.plan_event", return_value=plan) as planner,
+        patch("commutecompass.jobs.morning.fetch_alerts", return_value=[]),
+        patch("commutecompass.jobs.morning.build_notifier", return_value=digest_notifier),
+    ):
+        calendar.return_value.fetch_events.side_effect = fetch_events
+        morning_run(minimal_config)
+        prep_ping = store.get_pending_ping(event.id, "prep")
+        leave_ping = store.get_pending_ping(event.id, "leave")
+        assert prep_ping is not None and utc(prep_ping.fire_at) == utc(prep)
+        assert leave_ping is not None and utc(leave_ping.fire_at) == utc(leave)
+        now = prep
+        poll()
+        assert notifier.sent == [prep_ping.message]
+        expected = [prep_ping.message]
+        if starts_before_edge:
+            now = leave
+            poll()
+            expected.append(leave_ping.message)
+            assert notifier.sent == expected
+
+        now = edge
+        if starts_before_edge:
+            # A provider can now return the ongoing shift but no fresh trip.
+            planner.return_value = Plan(event=event, error="too_imminent")
+        morning_run(minimal_config)
+        morning_run(minimal_config)
+        digest = digest_notifier.sent[-1]
+        assert digest.count(event.title) == 1  # Neither discard nor duplicate the overlap.
+        if not starts_before_edge:
+            assert same_plan(store.get_plan(event.id), plan)
+            kept = store.get_pending_ping(event.id, "leave")
+            assert kept is not None and (kept.id, utc(kept.fire_at)) == (leave_ping.id, utc(leave))
+        assert store.get_pending_ping(event.id, "prep") is None
+        poll()
+        assert notifier.sent == expected
+
+        if not starts_before_edge:
+            now = leave
+            poll()
+            expected.append(leave_ping.message)
+        poll()
+        assert notifier.sent == expected
+        assert store.get_pending_ping(event.id, "leave") is None
+        with sqlite3.connect(minimal_config.paths.db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, fired_at FROM pings WHERE event_id = ?", (event.id,),
+            ).fetchall()
+        assert len(rows) == 2
+        assert {key: utc(datetime.fromisoformat(fired_at)) for key, fired_at in rows} == {
+            prep_ping.id: utc(prep), leave_ping.id: utc(leave),
+        }
 
 
 @pytest.mark.parametrize("outcome", ["virtual", "past", "prep-past", "no-route"])
@@ -1211,22 +1300,36 @@ def test_morning_silent_when_poll_heartbeat_fresh(minimal_config: Config) -> Non
     assert "poll loop has not run" not in text.lower()
 
 
+@pytest.mark.usefixtures("wide_today_window")
 def test_morning_run_fetches_and_plans(
     minimal_config: Config,
-    tmp_path: Path,
     today_events: list[Event],
     sample_route: Route,
 ) -> None:
-    """Verify the full morning sequence: fetch → plan → upsert → ping schedule → digest."""
+    """Look ahead for prep overlaps without scheduling unrelated next-day plans."""
+    primary_start = datetime(2026, 11, 4, 4, tzinfo=NYC_TZ)
+    next_start = datetime(2026, 11, 5, 4, tzinfo=NYC_TZ)
+    lookahead_end = datetime(2026, 11, 6, 4, tzinfo=NYC_TZ)
+    next_event = Event(
+        id="next-day", calendar_id="test-cal", calendar_name="Test",
+        title="Synthetic next day appointment",
+        start=datetime(2026, 11, 5, 12, tzinfo=NYC_TZ),
+        end=datetime(2026, 11, 5, 13, tzinfo=NYC_TZ),
+    )
+
+    def fetch_events(*, calendars: object, start: datetime, end: datetime) -> list[Event]:
+        return [
+            event for event in (*today_events, next_event) if start < event.end and event.start < end
+        ]
+
     with patch("commutecompass.jobs.morning.CalendarClient") as mock_cal_class, patch(
         "commutecompass.jobs.morning.fetch_alerts"
     ) as mock_fetch_alerts, patch(
         "commutecompass.jobs.morning.build_notifier"
     ) as mock_notifier_class:
         # ── CalendarClient mock ─────────────────────────────────────────
-        mock_cal = MagicMock()
-        mock_cal.fetch_events.return_value = today_events
-        mock_cal_class.return_value = mock_cal
+        mock_cal = mock_cal_class.return_value
+        mock_cal.fetch_events.side_effect = fetch_events
 
         # ── fetch_alerts mock ───────────────────────────────────────────
         mock_fetch_alerts.return_value = []
@@ -1245,38 +1348,30 @@ def test_morning_run_fetches_and_plans(
             prep_at=(now + timedelta(hours=3)) - timedelta(minutes=65),
         )
         evt2_plan = Plan(event=today_events[1], error="location_unresolved")
+        next_plan = Plan(
+            event=next_event,
+            route=sample_route,
+            prep_at=datetime(2026, 11, 5, 10, 55, tzinfo=NYC_TZ),
+            leave_at=datetime(2026, 11, 5, 11, 15, tzinfo=NYC_TZ),
+        )
+        plans = {plan.event.id: plan for plan in (evt1_plan, evt2_plan, next_plan)}
 
-        def mock_plan_event(
-            event: Event, config: Config, venues: Any, store: Any, llm: Any, *, mode_override: str | None = None, **_extra: Any
-        ) -> Plan:
-            if event.id == "evt-1":
-                return evt1_plan
-            return evt2_plan
+        def mock_plan_event(event: Event, **_extra: Any) -> Plan:
+            return plans[event.id]
 
         with patch("commutecompass.jobs.morning.plan_event", side_effect=mock_plan_event):
             morning_run(minimal_config)
 
-        # ── Verify calendar_client was called ───────────────────────────
-        mock_cal.fetch_events.assert_called_once()
-        call_args = mock_cal.fetch_events.call_args
-        # Compare by identity since CalendarSpec is a pydantic model
-        assert minimal_config.calendars[0].id == call_args.kwargs["calendars"][0].id
-        assert minimal_config.calendars[0].name == call_args.kwargs["calendars"][0].name
-        assert minimal_config.calendars[0].enabled == call_args.kwargs["calendars"][0].enabled
-
-        # Calendar timeMax is exclusive: next local 02:00, not inclusive day end.
-        from commutecompass.timeutil import logical_day_bounds_nyc
-
-        expected_start, _ = logical_day_bounds_nyc(now)
-        expected_end = expected_start + timedelta(days=1)
-        actual_start = call_args.kwargs["start"]
-        actual_end = call_args.kwargs["end"]
-        assert actual_start == expected_start, (
-            f"fetch_events start={actual_start} should be logical day start {expected_start}"
-        )
-        assert actual_end == expected_end, (
-            f"fetch_events end={actual_end} should be logical day end {expected_end}"
-        )
+        # Calendar timeMax is exclusive for both the primary and lookahead requests.
+        calls = mock_cal.fetch_events.call_args_list
+        assert [(utc(call.kwargs["start"]), utc(call.kwargs["end"])) for call in calls] == [
+            (utc(primary_start), utc(next_start)),
+            (utc(next_start), utc(lookahead_end)),
+        ]
+        for call in calls:
+            assert [cal.model_dump() for cal in call.kwargs["calendars"]] == [
+                cal.model_dump() for cal in minimal_config.calendars
+            ]
 
         # ── Verify store: both plans upserted ───────────────────────────
         store = Store(minimal_config.paths.db_path)
@@ -1286,7 +1381,7 @@ def test_morning_run_fetches_and_plans(
         assert saved_plan2 is not None
 
         # ── Verify pings scheduled for evt-1 (evt-2 has no route/leave_at) ─
-        pending = store.pending_pings(before=now + timedelta(days=1))
+        pending = store.pending_pings(before=lookahead_end)
         ping_map = {p.event_id: p for p in pending}
 
         assert "evt-1" in ping_map
@@ -1295,15 +1390,17 @@ def test_morning_run_fetches_and_plans(
         assert utc(prep_ping.fire_at) == utc(evt1_plan.prep_at)
         assert utc(leave_ping.fire_at) == utc(evt1_plan.leave_at)
 
-        # ── Verify no pings for evt-2 (error event) ─────────────────────
-        evt2_pings = [p for p in pending if p.event_id == "evt-2"]
-        assert evt2_pings == []
+        # Neither the unresolved event nor the non-overlapping lookahead
+        # appointment should get any reminder, including after today's cutoff.
+        assert "evt-2" not in ping_map
+        assert next_event.id not in ping_map
 
         # ── Verify digest was built and sent ─────────────────────────────
         mock_notifier.send.assert_called_once()
         digest_text = mock_notifier.send.call_args[0][0]
         assert "Example Class" in digest_text
         assert "Team Meeting" in digest_text
+        assert next_event.title not in digest_text
 
 
 def test_morning_run_skips_past_pings(

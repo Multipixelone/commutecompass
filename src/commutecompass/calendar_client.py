@@ -9,7 +9,7 @@ import re
 import tempfile
 import unicodedata
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
@@ -31,6 +31,21 @@ class AuthError(Exception):
 
 class CalendarFetchError(Exception):
     """Raised when a calendar page cannot be safely treated as a complete result."""
+
+
+def calendar_occurrences(events: list[Event]) -> dict[tuple[str, str], Event]:
+    """Deduplicate exact observations, never conflicting versions of an occurrence."""
+    occurrences: dict[tuple[str, str], Event] = {}
+    for event in events:
+        key = (event.calendar_id, event.id)
+        previous = occurrences.get(key)
+        if previous is not None and (
+            previous != event or previous.start.astimezone(UTC) != event.start.astimezone(UTC)
+            or previous.end.astimezone(UTC) != event.end.astimezone(UTC)
+        ):
+            raise CalendarFetchError("Conflicting observations of a calendar occurrence")
+        occurrences[key] = event
+    return occurrences
 
 
 _URL_RE = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
@@ -105,9 +120,12 @@ SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
 class CalendarClient:
     """Google Calendar API client with OAuth and event fetching."""
 
-    def __init__(self, client_secret_json: str, token_path: Path | str) -> None:
+    def __init__(
+        self, client_secret_json: str, token_path: Path | str, *, require_complete: bool = False,
+    ) -> None:
         self.client_secret_json = client_secret_json
         self.token_path = Path(token_path)
+        self.require_complete = require_complete
         self._creds: Credentials | None = None
 
     def _load_credentials(self) -> Credentials:
@@ -226,6 +244,7 @@ class CalendarClient:
                 continue
 
             page_token: str | None = None
+            seen_tokens: set[str] = set()
             while True:
                 response = (
                     service.events()
@@ -244,21 +263,36 @@ class CalendarClient:
                 # calendar (nor permission to return earlier partial results).
                 if not isinstance(response, Mapping):
                     raise CalendarFetchError("Invalid calendar response: expected a mapping")
-                items = response.get("items", [])
+                items = response.get("items") if self.require_complete else response.get("items", [])
                 if not isinstance(items, list):
                     raise CalendarFetchError("Invalid calendar response: expected an items list")
 
                 for index, item in enumerate(items):
                     try:
                         # Skip cancelled events and valid all-day events.
-                        if item.get("status") == "cancelled":
+                        status = item.get("status", "confirmed")
+                        if status == "cancelled":
                             continue
+                        if self.require_complete and status not in ("confirmed", "tentative"):
+                            raise ValueError("unknown calendar status")
                         event_id = item["id"]
                         if not isinstance(event_id, str) or not event_id.strip():
                             raise ValueError("missing event id")
                         start_info = item.get("start", {})
                         end_info = item.get("end", {})
-                        if not start_info.get("dateTime") and start_info.get("date"):
+                        if self.require_complete:
+                            if not isinstance(start_info, Mapping) or not isinstance(end_info, Mapping):
+                                raise ValueError("invalid calendar bounds")
+                            if "date" in start_info or "date" in end_info:
+                                if ("dateTime" in start_info or "dateTime" in end_info
+                                        or date.fromisoformat(start_info["date"])
+                                        >= date.fromisoformat(end_info["date"])):
+                                    raise ValueError("invalid all-day bounds")
+                                continue  # Valid all-day records are intentionally not planned.
+                            if any(datetime.fromisoformat(info["dateTime"]).utcoffset() is None
+                                   for info in (start_info, end_info)):
+                                raise ValueError("timed event requires explicit offsets")
+                        elif not start_info.get("dateTime") and start_info.get("date"):
                             continue
 
                         event = Event(
@@ -278,7 +312,14 @@ class CalendarClient:
                             virtual=_is_virtual_only(item),
                             recurring_event_id=_recurring_id(item),
                         )
+                        if (self.require_complete
+                                and event.start.astimezone(UTC) >= event.end.astimezone(UTC)):
+                            raise ValueError("nonpositive calendar event duration")
                     except (KeyError, ValueError, TypeError, AttributeError):
+                        if self.require_complete:
+                            raise CalendarFetchError(
+                                f"Malformed calendar event at index={index}"
+                            ) from None
                         # Never include payloads or exception text: they may contain
                         # private calendar titles, locations, or malformed values.
                         logging.getLogger(__name__).warning(
@@ -288,6 +329,10 @@ class CalendarClient:
                     events.append(event)
 
                 page_token = response.get("nextPageToken")
+                if self.require_complete and page_token is not None:
+                    if not isinstance(page_token, str) or not page_token or page_token in seen_tokens:
+                        raise CalendarFetchError("Invalid or repeated calendar page token")
+                    seen_tokens.add(page_token)
                 if not page_token:
                     break
 

@@ -150,15 +150,19 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
 
 
 @contextmanager
-def _private_listener(path: Path) -> Iterator[socket.socket]:
+def _private_listener(path: Path, reader_gid: int | None) -> Iterator[socket.socket]:
     # Anchor all operations to the checked directory, even if it is renamed.
     # The owner is trusted; neither bind nor cleanup follows the socket entry.
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     name = path.name
     try:
         info = os.fstat(directory)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise PermissionError("Today socket directory must be owned and mode 0700")
+        mode = 0o700 if reader_gid is None else 0o710
+        if (
+            info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode
+            or (reader_gid is not None and info.st_gid != reader_gid)
+        ):
+            raise PermissionError("Today socket directory has unexpected ownership or permissions")
         try:
             os.stat(name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
@@ -179,7 +183,10 @@ def _private_listener(path: Path) -> Iterator[socket.socket]:
                     pinned = os.fstat(entry)
                     if not stat.S_ISSOCK(pinned.st_mode) or _identity(pinned) != _identity(created):
                         raise OSError("Today socket entry changed during startup")
-                    os.chmod(f"/proc/self/fd/{entry}", 0o600)
+                    inode_path = f"/proc/self/fd/{entry}"
+                    if reader_gid is not None:
+                        os.chown(inode_path, -1, reader_gid)
+                    os.chmod(inode_path, 0o600 if reader_gid is None else 0o660)
                     listener.settimeout(_ACCEPT_TIMEOUT)
                     listener.listen(MAX_HANDLERS)
                     yield listener
@@ -203,14 +210,16 @@ class TodayServer:
     """Single-use lifecycle: ``with TodayServer(path, store): ...``.
 
     The parent directory must already exist and be owned by this user with
-    permissions 0700. No existing socket or other entry is removed at startup.
+    permissions 0700 (0710 and matching group with an explicit reader_gid).
+    No existing socket or other entry is removed at startup.
     ``close()`` stops accepting, lets bounded requests finish, then removes our
     socket entry if it is still in place. Linux procfs is required to pin it.
     """
 
-    def __init__(self, path: Path, store: SnapshotStore) -> None:
+    def __init__(self, path: Path, store: SnapshotStore, *, reader_gid: int | None = None) -> None:
         self._path = path
         self._store = store
+        self._reader_gid = reader_gid
         self._stopping = Event()
         self._resources = ExitStack()
         self._thread: Thread | None = None
@@ -219,7 +228,7 @@ class TodayServer:
         if self._thread is not None or self._stopping.is_set():
             raise RuntimeError("Today server is single-use")
         with ExitStack() as stack:
-            listener = stack.enter_context(_private_listener(self._path))
+            listener = stack.enter_context(_private_listener(self._path, self._reader_gid))
             thread = Thread(target=self._run, args=(listener,), name="today-listener", daemon=True)
             thread.start()
             self._thread = thread

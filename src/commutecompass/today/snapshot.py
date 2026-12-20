@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import Lock
 
-from .projection import SourceObservation, as_utc, project_today
+from .evidence import AlarmEvidence, as_utc
+from .projection import SourceObservation, project_today
 
 MAX_BODY_BYTES = 65_536
 
@@ -41,10 +42,13 @@ class SnapshotStore:
             raise ValueError("Today clock must return UTC")
         return as_utc(now)
 
-    def publish(self, timezone: str, sources: Sequence[SourceObservation]) -> PublishedSnapshot:
+    def publish(
+        self, timezone: str, sources: Sequence[SourceObservation], *,
+        alarm: AlarmEvidence | None = None,
+    ) -> PublishedSnapshot:
         """Project, validate and atomically install; failure leaves previous bytes alone."""
         observed_at = self._now()
-        document = project_today(observed_at, timezone, sources)
+        document = project_today(observed_at, timezone, sources, alarm=alarm)
         raw_expiry = document["expires_at"]
         assert isinstance(raw_expiry, str)
         snapshot = PublishedSnapshot(
@@ -61,8 +65,10 @@ class SnapshotStore:
         with self._lock:
             if not snapshot.observed_at <= self._now() < snapshot.expires_at:
                 raise ValueError("Today snapshot not current at publication")
-            if self._current is not None and snapshot.observed_at < self._current.observed_at:
-                raise ValueError("Today snapshot older than current publication")
+            if self._current is not None and snapshot.observed_at <= self._current.observed_at:
+                if snapshot == self._current:
+                    return self._current
+                raise ValueError("Today snapshot conflicts with current publication ordering")
             self._current = snapshot
         return snapshot
 

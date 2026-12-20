@@ -1,0 +1,258 @@
+diff --git a/src/bin/zjstatus.rs b/src/bin/zjstatus.rs
+--- a/src/bin/zjstatus.rs
++++ b/src/bin/zjstatus.rs
+@@ -1,7 +1,7 @@
+ use zellij_tile::prelude::*;
+
+ use chrono::Local;
+-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
++use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
+ use uuid::Uuid;
+
+ use zjstatus::{
+@@ -17,6 +17,7 @@
+         session::SessionWidget,
+         swap_layout::SwapLayoutWidget,
+         tabs::TabsWidget,
++        today::{TODAY_GENERATION_KEY, TodayCommand, TodayWidget},
+         widget::Widget,
+     },
+ };
+@@ -29,6 +30,7 @@
+     pending_events: Vec<Event>,
+     got_permissions: bool,
+     attention_enabled: bool,
++    today: Option<TodayCommand>,
+     state: ZellijState,
+     userspace_configuration: BTreeMap<String, String>,
+     module_config: config::ModuleConfig,
+@@ -98,6 +100,15 @@
+                 "attention".to_owned(),
+                 Arc::new(AttentionWidget::new(&configuration)),
+             );
+         }
++        self.today = if self.module_config.contains_widget("today") {
++            self.widget_map.insert(
++                "today".to_owned(),
++                Arc::new(TodayWidget::new(&configuration)),
++            );
++            TodayCommand::new(&configuration)
++        } else {
++            None
++        };
+         self.focus_cwd_commands =
+             zjstatus::widgets::command::focus_cwd_command_names(&configuration);
+@@ -119,6 +130,7 @@
+             cache_mask: 0,
+             incoming_notification: None,
+             attention_count: 0,
++            today_output: String::new(),
+             focused_pane_id: None,
+             focused_pane_cwd: None,
+         };
+@@ -256,8 +268,15 @@
+             zjstatus::widgets::command::release_command_lock(&self.state, name);
+         }
+     }
+
++    fn set_today_output(&mut self, output: String) {
++        if self.state.today_output != output {
++            self.state.today_output = output;
++            self.module_config.invalidate_widget("today");
++        }
++    }
++
+     fn handle_event(&mut self, event: Event) -> bool {
+         let mut should_render = false;
+         match event {
+             Event::Mouse(mouse_info) => {
+@@ -324,6 +343,18 @@
+             }
+             Event::RunCommandResult(exit_code, stdout, stderr, context) => {
+                 tracing::Span::current().record("event_type", "Event::RunCommandResult");
++                if let Some(generation) = context.get(TODAY_GENERATION_KEY) {
++                    let output = self.today.as_mut().and_then(|today| {
++                        today.complete(Instant::now(), generation, exit_code, &stdout)
++                    });
++                    if let Some(output) = output {
++                        self.set_today_output(output);
++                        self.state.cache_mask = 0;
++                        return true;
++                    }
++                    return false;
++                }
++
+                 tracing::debug!(
+                     exit_code = ?exit_code,
+                     stdout = ?String::from_utf8(stdout.clone()),
+@@ -417,6 +448,16 @@
+             Event::Timer(_) => {
+                 tracing::Span::current().record("event_type", "Event::Timer");
+                 set_timeout(REFRESH_INTERVAL_SECONDS);
++                if let Some(today) = &mut self.today
++                    && today.poll(Instant::now(), |executable, context| {
++                        #[cfg(not(test))]
++                        run_command(&[executable], context);
++                        #[cfg(test)]
++                        let _ = (executable, context);
++                    })
++                {
++                    self.set_today_output(String::new());
++                }
+                 self.state.cache_mask = 0;
+
+                 should_render = true;
+diff --git a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -24,6 +24,7 @@
+     pub start_time: DateTime<Local>,
+     pub incoming_notification: Option<notification::Message>,
+     pub attention_count: usize,
++    pub today_output: String,
+     pub cache_mask: u8,
+     pub focused_pane_id: Option<PaneId>,
+     pub focused_pane_cwd: Option<std::path::PathBuf>,
+diff --git a/src/render.rs b/src/render.rs
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -253,8 +253,10 @@
+             output = output.replace(match_name, &result);
+         }
+
+-        // A hidden attention badge must not leave a styled but nonempty center section.
+-        let res = if output.is_empty() && self.cache.contains_key("attention") {
++        // Hidden badges must not leave a styled but nonempty center section.
++        let res = if output.is_empty()
++            && (self.cache.contains_key("attention") || self.cache.contains_key("today"))
++        {
+             output
+         } else {
+             self.format_string(&output)
+diff --git a/src/widgets/mod.rs b/src/widgets/mod.rs
+--- a/src/widgets/mod.rs
++++ b/src/widgets/mod.rs
+@@ -7,4 +7,5 @@
+ pub mod session;
+ pub mod swap_layout;
+ pub mod tabs;
++pub mod today;
+ pub mod widget;
+diff --git a/src/widgets/today.rs b/src/widgets/today.rs
+new file mode 100644
+--- /dev/null
++++ b/src/widgets/today.rs
+@@ -0,0 +1,113 @@
++use std::{
++    collections::BTreeMap,
++    path::Path,
++    time::{Duration, Instant},
++};
++
++use crate::{config::ZellijState, render::FormattedPart, widgets::widget::Widget};
++
++pub const TODAY_GENERATION_KEY: &str = "commutecompass_today_generation";
++const POLL_INTERVAL: Duration = Duration::from_secs(15);
++// The adapter has a 2s timeout and a 1s kill grace; allow for result delivery.
++const RESULT_TIMEOUT: Duration = Duration::from_secs(4);
++
++pub struct TodayCommand {
++    executable: String,
++    generation: u64,
++    next_poll: Option<Instant>,
++    active: Option<(u64, Instant)>,
++}
++
++impl TodayCommand {
++    pub fn new(config: &BTreeMap<String, String>) -> Option<Self> {
++        let executable = config.get("today_command")?;
++        if !Path::new(executable).is_absolute() {
++            return None;
++        }
++        Some(Self {
++            executable: executable.clone(),
++            generation: 0,
++            next_poll: None,
++            active: None,
++        })
++    }
++
++    /// Poll only from the plugin timer. True means an in-flight generation timed out.
++    pub fn poll(
++        &mut self,
++        now: Instant,
++        launch: impl FnOnce(&str, BTreeMap<String, String>),
++    ) -> bool {
++        let expired = self.active.is_some_and(|(_, deadline)| now >= deadline);
++        if expired {
++            self.active = None;
++        }
++        if self.active.is_none() && self.next_poll.is_none_or(|next| now >= next) {
++            self.generation += 1;
++            self.active = Some((self.generation, now + RESULT_TIMEOUT));
++            self.next_poll = Some(now + POLL_INTERVAL);
++            launch(
++                &self.executable,
++                BTreeMap::from([(TODAY_GENERATION_KEY.to_owned(), self.generation.to_string())]),
++            );
++        }
++        expired
++    }
++
++    /// None rejects an old/late result; an accepted empty string hides the widget.
++    pub fn complete(
++        &mut self,
++        now: Instant,
++        generation: &str,
++        exit_code: Option<i32>,
++        stdout: &[u8],
++    ) -> Option<String> {
++        let (active, deadline) = self.active?;
++        if now >= deadline || generation.parse::<u64>().ok()? != active {
++            return None;
++        }
++        self.active = None;
++
++        let output = if exit_code == Some(0) {
++            std::str::from_utf8(stdout).unwrap_or_default().trim()
++        } else {
++            ""
++        };
++        // Compact output is a single plain-text line, not terminal markup.
++        if output.chars().any(char::is_control) {
++            return Some(String::new());
++        }
++        Some(output.to_owned())
++    }
++}
++
++pub struct TodayWidget {
++    format: Vec<FormattedPart>,
++}
++
++impl TodayWidget {
++    pub fn new(config: &BTreeMap<String, String>) -> Self {
++        let format = config.get("today_format").map_or("{output}", String::as_str);
++        Self {
++            format: FormattedPart::multiple_from_format_string(format, config),
++        }
++    }
++}
++
++impl Widget for TodayWidget {
++    fn process(&self, _name: &str, state: &ZellijState) -> String {
++        if state.today_output.is_empty() {
++            return String::new();
++        }
++
++        let mut output = String::new();
++        for part in &self.format {
++            output.push_str(
++                &part.format_string(&part.content.replace("{output}", &state.today_output)),
++            );
++        }
++        output
++    }
++
++    fn process_click(&self, _name: &str, _state: &ZellijState, _pos: usize) {}
++}

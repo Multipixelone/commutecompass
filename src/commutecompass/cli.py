@@ -439,9 +439,10 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
     """Push tomorrow's earliest prep time to the configured HA script.
 
     Designed to run from a systemd timer in the evening (e.g. 21:00 NYC).
-    Plans tomorrow's events, picks the earliest prep_at, and POSTs it to
-    ``[home_assistant.tomorrow].script`` so an iOS Shortcut can poll HA
-    and set an on-device wake alarm. Today's planned state is left alone.
+    Includes the upcoming civil morning even if an early event starts before
+    the next planning day. POSTs the earliest prep_at to
+    ``[home_assistant.tomorrow].script`` for the iOS Shortcut. Existing commute
+    plans and pings are left alone.
     """
     config_path: Path = ctx.obj["config_path"]
     cfg = _load_config(config_path)
@@ -855,7 +856,7 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
     from commutecompass.models import Origin
     from commutecompass.planner import plan_event
     from commutecompass.store import Store
-    from commutecompass.timeutil import logical_day_bounds_nyc, now_nyc
+    from commutecompass.timeutil import logical_day_window, now_nyc
     from commutecompass.venues import VenueRegistry
 
     store = Store(Path(cfg.paths.db_path))
@@ -907,7 +908,7 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
     existing = store.get_plan(event_id)
     if existing is None:
         click.echo(f"No plan found for event {event_id}. Trying to fetch from calendar...")
-        day_start, day_end = logical_day_bounds_nyc(now_nyc())
+        day_start, day_end = logical_day_window(now_nyc())
         events = cal_client.fetch_events(
             [CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled) for cal in cfg.calendars],
             day_start,
@@ -1042,8 +1043,8 @@ def status(ctx: click.Context, as_json: bool) -> None:
 
     store = Store(Path(cfg.paths.db_path))
     now = now_nyc()
-    plans = store.today_plans()
-    pings = store.all_pings_today()
+    plans = store.today_plans(now)
+    pings = store.all_pings_today(now)
     location = store.get_current_location(max_age_minutes=None)
     cache_stats = store.geocode_cache_stats()
 
@@ -1569,15 +1570,15 @@ def mute(ctx: click.Context, selector: str | None, today: bool) -> None:
 
 def _mute(cfg: Config, selector: str | None, today: bool) -> None:
     from commutecompass.store import Store
-    from commutecompass.timeutil import logical_day_bounds_nyc
+    from commutecompass.timeutil import logical_day_window
 
     store = Store(Path(cfg.paths.db_path))
     if today:
-        plans = store.today_plans()
+        day_start, day_end = logical_day_window()
+        plans = store.plans_in_window(day_start, day_end)
         if not plans:
             click.echo("No plans today to mute.")
             return
-        _day_start, day_end = logical_day_bounds_nyc()
         muted = 0
         for plan in plans:
             store.mute_event(plan.event.id, expires_at=day_end)

@@ -55,7 +55,7 @@ def today_contract(fixtures_dir: Path) -> Draft202012Validator:
     validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
     # This fixture passes the regex but has February 29 in a non-leap year.
     # jsonschema silently ignores the optional format if its checker isn't installed.
-    bad_date = json.loads((root / "bad-timestamp.json").read_text(encoding="utf-8"))
+    bad_date = json.loads((root / "invalid" / "bad-timestamp.json").read_text(encoding="utf-8"))
     with pytest.raises(ValidationError) as invalid:
         validator.validate(bad_date)
     assert invalid.value.validator == "format"
@@ -438,6 +438,7 @@ def test_unix_http_statuses_permissions_and_no_upstream_actions(
         assert (status, body) == (200, unavailable.body)
         assert json.loads(body)["timeline"]["availability"] == "unavailable"
 
+        clock.set(_NOW + timedelta(seconds=1))
         live = store.publish(_ZONE, (_SOURCE,))
         monkeypatch.setattr(store, "publish", forbidden("publish-on-read"))
         status, _, body = _request(socket_path)

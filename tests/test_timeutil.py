@@ -7,7 +7,6 @@ from datetime import UTC, datetime, time, timedelta
 import pytest
 
 from commutecompass.timeutil import (
-    DAY_START_HOUR,
     NYC_TZ,
     is_within_quiet_hours,
     logical_day_bounds_nyc,
@@ -242,21 +241,31 @@ class TestToNycDST:
 
 
 class TestLogicalDayBoundsNyc:
-    """Test logical_day_bounds_nyc() with 2AM day start."""
+    """Planning day rolls at local 04:00, not midnight or the old 02:00 cutoff."""
 
-    def test_reference_before_day_start_maps_to_previous_logical_day(self) -> None:
-        ref = datetime(2026, 5, 12, 1, 30, 0, tzinfo=NYC_TZ)
+    @pytest.mark.parametrize(
+        "hour,minute,owner",
+        [(1, 59, 11), (2, 0, 11), (3, 59, 11), (4, 0, 12), (9, 0, 12)],
+        ids=["0159", "0200", "0359", "0400", "daytime"],
+    )
+    def test_membership(self, hour: int, minute: int, owner: int) -> None:
+        ref = datetime(2026, 5, 12, hour, minute, tzinfo=NYC_TZ)
         start, end = logical_day_bounds_nyc(ref)
+        assert start == datetime(2026, 5, owner, 4, tzinfo=NYC_TZ)
+        assert end == datetime(2026, 5, owner + 1, 3, 59, 59, 999999, tzinfo=NYC_TZ)
 
-        assert start == datetime(2026, 5, 11, DAY_START_HOUR, 0, 0, tzinfo=NYC_TZ)
-        assert end == datetime(2026, 5, 12, 1, 59, 59, 999999, tzinfo=NYC_TZ)
-
-    def test_reference_after_day_start_maps_to_same_calendar_day(self) -> None:
-        ref = datetime(2026, 5, 12, 9, 0, 0, tzinfo=NYC_TZ)
-        start, end = logical_day_bounds_nyc(ref)
-
-        assert start == datetime(2026, 5, 12, DAY_START_HOUR, 0, 0, tzinfo=NYC_TZ)
-        assert end == datetime(2026, 5, 13, 1, 59, 59, 999999, tzinfo=NYC_TZ)
+    @pytest.mark.parametrize("ref,start,end", [
+        pytest.param("2026-03-08T03:30:00-04:00", "2026-03-07T09:00:00Z",
+                     "2026-03-08T07:59:59.999999Z", id="spring"),
+        pytest.param("2026-11-01T01:30:00-04:00", "2026-10-31T08:00:00Z",
+                     "2026-11-01T08:59:59.999999Z", id="fall-first-fold"),
+        pytest.param("2026-11-01T01:30:00-05:00", "2026-10-31T08:00:00Z",
+                     "2026-11-01T08:59:59.999999Z", id="fall-second-fold"),
+    ])
+    def test_dst_bounds_are_local_0400_instants(self, ref: str, start: str, end: str) -> None:
+        actual_start, actual_end = logical_day_bounds_nyc(datetime.fromisoformat(ref))
+        assert actual_start.astimezone(UTC) == datetime.fromisoformat(start)
+        assert actual_end.astimezone(UTC) == datetime.fromisoformat(end)
 
     def test_invalid_day_start_raises(self) -> None:
         with pytest.raises(ValueError):

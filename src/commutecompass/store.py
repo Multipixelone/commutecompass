@@ -30,11 +30,11 @@ def _alarm_instant(value: datetime) -> datetime:
 
 
 def _logical_day_window(reference: datetime | None = None) -> tuple[datetime, datetime]:
-    """Exclusive NYC wall-day bounds, without subtracting across a DST fold."""
-    from commutecompass.timeutil import logical_day_bounds_nyc
+    """Return the planning-day bounds as comparable instants."""
+    from commutecompass.timeutil import logical_day_window
 
-    start, _ = logical_day_bounds_nyc(reference)
-    return start.astimezone(UTC), (start + timedelta(days=1)).astimezone(UTC)
+    start, end = logical_day_window(reference)
+    return start.astimezone(UTC), end.astimezone(UTC)
 
 
 def _now_iso() -> str:
@@ -441,7 +441,7 @@ class Store:
         expected_deadline_at: datetime | None = None,
         expected_version: int | None = None,
     ) -> None:
-        """Compare intent identity then bind; calendar deadlines may cross 02:00.
+        """Compare intent identity then bind, independent of planning-day membership.
 
         A complete expected identity proves which manual intent the caller selected;
         its calendar deadline need not share the manual deadline's logical day.
@@ -534,17 +534,29 @@ class Store:
         data = _json_loads(row[0])
         return Plan.model_validate(data)
 
-    def today_plans(self) -> list[Plan]:
-        """Return plans for the current logical day in America/New_York.
+    def today_plans(self, reference: datetime | None = None) -> list[Plan]:
+        """Return plans owned by the current NYC planning day (by event start)."""
+        return self.plans_in_window(*_logical_day_window(reference))
 
-        Logical day boundary is 02:00-01:59 local time.
-        """
-        today_start, today_end = _logical_day_window()
+    def plans_in_window(
+        self, start: datetime, end: datetime, *, include_overlaps: bool = False,
+    ) -> list[Plan]:
+        """Select by start ownership, or by appointment/preparation overlap."""
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+
+        def in_window(plan: Plan) -> bool:
+            event_start = plan.event.start.astimezone(UTC)
+            if not include_overlaps:
+                return start <= event_start < end
+            first = min(t.astimezone(UTC) for t in (plan.prep_at, plan.leave_at, plan.event.start)
+                        if t is not None)
+            return first < end and start < plan.event.end.astimezone(UTC)
+
         with self._connect() as conn:
             rows = conn.execute("SELECT plan_json FROM plans").fetchall()
-        plans = [Plan.model_validate_json(row[0]) for row in rows]
+        plans = (Plan.model_validate_json(row[0]) for row in rows)
         return sorted(
-            (plan for plan in plans if today_start <= plan.event.start.astimezone(UTC) < today_end),
+            (plan for plan in plans if in_window(plan)),
             key=lambda plan: (plan.event.start.astimezone(UTC), plan.event.id),
         )
 
@@ -652,6 +664,7 @@ class Store:
     def reconcile_poll_replan(
         self, expected: Plan, updated: Plan, now: datetime,
         *, alert_notification: tuple[str, str] | None = None,
+        notification_day_start: datetime | None = None,
     ) -> PollReplanOutcome | None:
         """Commit a poll replan plus actionable alarms under full-plan CAS.
 
@@ -731,7 +744,8 @@ class Store:
             ).fetchone()
             if alert_notification is not None:
                 alert_id, message = alert_notification
-                day_start, _ = _logical_day_window(now)
+                day_start = (notification_day_start.astimezone(UTC)
+                             if notification_day_start is not None else _logical_day_window(now)[0])
                 expires = min(
                     updated.event.start.astimezone(UTC),
                     now.astimezone(UTC) + timedelta(seconds=ALERT_NOTIFICATION_GRACE_SECONDS),
@@ -739,8 +753,11 @@ class Store:
                 conn.execute(
                     """INSERT INTO alert_notifications
                        (alert_id, event_id, day_start, message, expires_at)
-                       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                    (alert_id, updated.event.id, day_start.isoformat(), message, expires.isoformat()),
+                       SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                           SELECT 1 FROM alert_notifications WHERE alert_id = ? AND event_id = ?
+                       ) ON CONFLICT DO NOTHING""",
+                    (alert_id, updated.event.id, day_start.isoformat(), message, expires.isoformat(),
+                     alert_id, updated.event.id),
                 )
             return PollReplanOutcome(
                 actionable_due=any(row[0] == "leave" or not obsolete_prep for row in due),
@@ -815,6 +832,7 @@ class Store:
 
     def reconcile_morning_plan(
         self, plan: Plan, now: datetime, *, expected: Plan | None, clarification: bool = False,
+        preserve_fired: bool = False,
     ) -> bool:
         """CAS the plan and per-kind reminders, preserving last-good on outage.
 
@@ -823,6 +841,8 @@ class Store:
         instead of being dropped, while the plan keeps its real deadlines. Prep
         is retired once leave is due. Existing rows for unchanged deadlines are
         preserved; a missing overdue row skipped by morning can be created.
+        A start-owner run can inherit a consumed lookahead reminder even when
+        a fresh route reports a different deadline for the same event start.
         """
         from commutecompass.format import format_leave_ping, format_prep_ping
 
@@ -860,6 +880,11 @@ class Store:
                 ("prep", plan.prep_at, expected.prep_at if expected else None, format_prep_ping),
                 ("leave", plan.leave_at, old_leave, format_leave_ping),
             ):
+                if preserve_fired and conn.execute(
+                    "SELECT 1 FROM pings WHERE event_id = ? AND kind = ? "
+                    "AND retired = 0 AND fired = 1 LIMIT 1", (plan.event.id, kind),
+                ).fetchone() is not None:
+                    continue
                 unchanged = (deadline is not None and old_deadline is not None
                              and deadline.astimezone(UTC) == old_deadline.astimezone(UTC))
                 obsolete = (plan.event.start.astimezone(UTC) <= instant
@@ -1213,11 +1238,14 @@ class Store:
 
     def is_alert_seen_today(self, alert_id: str) -> bool:
         """Only acknowledged delivery, never legacy processing, is announced."""
-        day_start, _ = _logical_day_window()
+        day_start, day_end = _logical_day_window()
         with self._connect() as conn:
             return conn.execute(
-                "SELECT 1 FROM alert_notifications WHERE alert_id = ? AND day_start = ? "
-                "AND delivered_at IS NOT NULL LIMIT 1", (alert_id, day_start.isoformat()),
+                """SELECT 1 FROM alert_notifications WHERE alert_id = ?
+                   AND (day_start = ? AND delivered_at IS NOT NULL
+                        OR julianday(delivered_at) >= julianday(?)
+                           AND julianday(delivered_at) < julianday(?)) LIMIT 1""",
+                (alert_id, day_start.isoformat(), day_start.isoformat(), day_end.isoformat()),
             ).fetchone() is not None
 
     def claim_alert_processing(self, alert_id: str, event_id: str, now: datetime) -> str | None:
@@ -1325,9 +1353,9 @@ class Store:
 
     # ── Diagnostics ────────────────────────────────────────────────────────────
 
-    def all_pings_today(self) -> list[PingEntry]:
+    def all_pings_today(self, reference: datetime | None = None) -> list[PingEntry]:
         """Return current-day ping history, ordered by instant then stable ID."""
-        day_start, day_end = _logical_day_window()
+        day_start, day_end = _logical_day_window(reference)
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, event_id, kind, fire_at, fired, fired_at, message, send_attempts FROM pings",
@@ -1496,7 +1524,7 @@ class Store:
             )
             return cursor.rowcount
 
-    def is_muted(self, event_id: str) -> bool:
+    def is_muted(self, event_id: str, *, at: datetime | None = None) -> bool:
         """Return True if ``event_id`` has a non-expired mute record.
 
         ``expires_at`` IS NULL means "forever"; otherwise the mute is active
@@ -1515,7 +1543,9 @@ class Store:
         expires_at = row[0]
         if expires_at is None:
             return True
-        return now_nyc() < datetime.fromisoformat(expires_at)
+        return (at if at is not None else now_nyc()).astimezone(UTC) < (
+            datetime.fromisoformat(expires_at).astimezone(UTC)
+        )
 
     # ── Pending-ping lookup ────────────────────────────────────────────────────
 

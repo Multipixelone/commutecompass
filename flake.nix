@@ -93,6 +93,8 @@
       }
     )
     // {
+      lib.mkZellijToday = import ./nix/zellij-today;
+
       nixosModules.default = import ./nix/module.nix;
       nixosModules.commutecompass = import ./nix/module.nix;
 

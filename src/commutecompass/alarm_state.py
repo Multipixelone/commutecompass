@@ -7,6 +7,7 @@ not bind it. All persisted identities and comparisons use UTC instants.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -67,9 +68,59 @@ def load_last_publish(config: Config) -> dict[str, object] | None:
     return _store(config, initialize=False).load_alarm_last_publish()
 
 
-def save_last_publish(config: Config, payload: dict[str, object]) -> None:
-    """Record a successful publish; callers must not call this after a failure."""
-    _store(config).save_alarm_last_publish(payload)
+def _published_early_morning(payload: dict[str, object], now: datetime) -> date | None:
+    """Identify an elapsed automatic wake before its civil morning's 04:00."""
+    from commutecompass.timeutil import logical_day_window
+
+    if (payload.get("deadline_source") or payload.get("source")) not in ("calendar", "fallback"):
+        return None
+    try:
+        wake = _aware(datetime.fromisoformat(str(payload["wake_at"])))
+        morning = date.fromisoformat(str(payload.get("morning") or payload["day"]))
+        if not payload.get("morning"):
+            anchor = payload.get("event_start_at") or payload.get("deadline_at") or payload["wake_at"]
+            anchor_day = _aware(datetime.fromisoformat(str(anchor))).astimezone(NYC_TZ).date()
+            morning = max(morning, anchor_day)
+        _, boundary = logical_day_window(datetime.combine(morning, time.min, NYC_TZ))
+        return morning if wake <= _aware(now) and wake < boundary.astimezone(UTC) else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def elapsed_early_morning(payload: dict[str, object], now: datetime) -> date | None:
+    """Read a bounded watermark and fold in the current successful publication."""
+    dates = [_published_early_morning(payload, now)]
+    try:
+        dates.append(date.fromisoformat(str(payload.get("elapsed_early_morning"))))
+    except ValueError:
+        pass
+    return max((d for d in dates if d is not None), default=None)
+
+
+def save_last_publish(
+    config: Config, payload: dict[str, object], *, observed_at: datetime | None = None,
+) -> None:
+    """Record a successful publish, preserving an elapsed early wake on replacement."""
+    if observed_at is None:
+        _store(config).save_alarm_last_publish(payload)
+        return
+
+    store = _store(config)
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT last_publish_json FROM alarm_state WHERE id = 1").fetchone()
+        if row is not None and row[0] is not None:
+            try:
+                old = json.loads(row[0])
+                elapsed = elapsed_early_morning(old, observed_at) if isinstance(old, dict) else None
+            except ValueError:
+                elapsed = None
+            if elapsed is not None:
+                payload = {**payload, "elapsed_early_morning": elapsed.isoformat()}
+        conn.execute("""
+            INSERT INTO alarm_state (id, last_publish_json) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET last_publish_json = excluded.last_publish_json
+        """, (json.dumps(payload, allow_nan=False),))
 
 
 def bind_manual(
@@ -83,8 +134,8 @@ def bind_manual(
 
     Pass the exact ``load_manual`` result observed before publishing as
     ``expected_manual``. Its version rejects even identical replacements during
-    publication. ``deadline_at`` may be an earlier calendar deadline on the
-    manual's logical day; the wake itself may cross that day's boundary.
+    publication. ``deadline_at`` may be an earlier calendar deadline from the
+    same civil morning, regardless of the appointment's planning-day owner.
 
     Legacy callers without a loaded identity can only bind an exact matching
     deadline. They cannot detect an identical replacement during publication.

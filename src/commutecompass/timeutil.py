@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 NYC_TZ = ZoneInfo("America/New_York")
 
 # Business day boundary for commute planning.
-# Events between 00:00-01:59 local NYC are treated as part of the previous day.
-DAY_START_HOUR = 2
+# Events between 00:00 and 03:59 local belong to the preceding planning day.
+DAY_START_HOUR = 4
 
 
 def now_nyc() -> datetime:
@@ -30,34 +30,39 @@ def parse_iso_nyc(s: str) -> datetime:
     return to_nyc(dt)
 
 
+def logical_day_window(
+    reference: datetime | None = None,
+    *,
+    zone: ZoneInfo = NYC_TZ,
+    day_start_hour: int = DAY_START_HOUR,
+) -> tuple[datetime, datetime]:
+    """Return aware local bounds [start, next start) for the planning day.
+
+    A naive reference is interpreted as local time for compatibility. Build
+    each edge from its own civil date; a DST planning day need not be 24 hours.
+    """
+    boundary = time(day_start_hour)
+    if reference is None:
+        reference = now_nyc()
+    ref = (reference.replace(tzinfo=zone) if reference.utcoffset() is None
+           else reference.astimezone(zone))
+    day = ref.date()
+    if ref.astimezone(UTC) < datetime.combine(day, boundary, zone).astimezone(UTC):
+        day -= timedelta(days=1)
+    return (
+        datetime.combine(day, boundary, zone),
+        datetime.combine(day + timedelta(days=1), boundary, zone),
+    )
+
+
 def logical_day_bounds_nyc(
     reference: datetime | None = None,
     *,
     day_start_hour: int = DAY_START_HOUR,
 ) -> tuple[datetime, datetime]:
-    """Return NYC logical day bounds [start, end] for a reference time.
-
-    The logical day starts at ``day_start_hour`` in NYC local time, not midnight.
-    Example with ``day_start_hour=2``:
-    - reference 2026-05-12 01:30 => day is 2026-05-11 02:00 to 2026-05-12 01:59:59.999999
-    - reference 2026-05-12 09:00 => day is 2026-05-12 02:00 to 2026-05-13 01:59:59.999999
-
-    Args:
-        reference: Datetime used to choose the logical day (defaults to now in NYC).
-        day_start_hour: Local NYC hour (0-23) at which the logical day begins.
-
-    Returns:
-        Tuple of (start_inclusive, end_inclusive), both timezone-aware NYC datetimes.
-    """
-    if not 0 <= day_start_hour <= 23:
-        raise ValueError("day_start_hour must be between 0 and 23")
-
-    ref = now_nyc() if reference is None else to_nyc(reference)
-    start = ref.replace(hour=day_start_hour, minute=0, second=0, microsecond=0)
-    if ref < start:
-        start = start - timedelta(days=1)
-    end = start + timedelta(days=1) - timedelta(microseconds=1)
-    return start, end
+    """Compatibility view of the NYC planning day, with an inclusive end."""
+    start, end = logical_day_window(reference, day_start_hour=day_start_hour)
+    return start, (end.astimezone(UTC) - timedelta(microseconds=1)).astimezone(NYC_TZ)
 
 
 def is_within_quiet_hours(dt: datetime, start: time, end: time) -> bool:

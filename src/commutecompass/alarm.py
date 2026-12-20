@@ -11,10 +11,9 @@ Wake rule (Q2/Q8)::
                 = prep_at - wake_lead                  (window disabled / no leave_at)
     no plan-able events -> fallback window (plain fallback_time if disabled)
 
-Target logical day: today's wake if it is still in the future, else
-tomorrow's, then the following day's if both have elapsed. All arithmetic is done
-in absolute (UTC) time so DST transition
-days stay correct; wall-clock values are rendered in America/New_York.
+Fetch plans by 04:00 start ownership, then choose the first eligible civil
+morning, including appointments on both sides of the ownership edge. Apply
+leads and compare instants in UTC; render wall-clock values in America/New_York.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ from commutecompass.alarm_contract import (
     new_schedule,
     validate_manual_snoozes,
 )
-from commutecompass.timeutil import NYC_TZ, logical_day_bounds_nyc, now_nyc, to_nyc
+from commutecompass.timeutil import NYC_TZ, logical_day_window, now_nyc, to_nyc
 
 if TYPE_CHECKING:
     from commutecompass.alarm_state import ManualWake
@@ -116,6 +115,8 @@ class WakeResult:
     manual_snoozes: int | None = None
     # Empty for all warning types other than pure unresolved-location planning.
     _location_blockers: frozenset[str] = field(default_factory=frozenset, repr=False, compare=False)
+    _event_start_at: datetime | None = field(default=None, repr=False, compare=False)
+    _morning: date | None = field(default=None, repr=False, compare=False)
 
     @property
     def has_only_location_blockers(self) -> bool:
@@ -214,59 +215,103 @@ def _fallback_window(day_start: datetime, config: Config) -> tuple[datetime, dat
     return _window_start(deadline, config), deadline
 
 
-def wake_for_day(
-    day_start: datetime, plans: list[Plan], config: Config, *, now: datetime | None = None
-) -> tuple[datetime, Plan | None]:
-    """Return the day's first wake, retaining historical evidence it has elapsed.
+@dataclass(frozen=True)
+class _WakeCandidate:
+    """Alarm geometry and civil selection date, independent of start ownership."""
 
-    An unresolved event that has already started cannot require a future wake:
-    its start is a conservative upper bound on prep. Keep that bound rather than
-    dropping the event and inventing a second wake from a later appointment.
-    Unknown future timings still fail closed, even after the day's fallback.
-    """
-    wake, selected_deadline = _fallback_window(day_start, config)
-    first: Plan | None = None
+    owner: datetime
+    morning: date
+    wake: datetime
+    deadline: datetime | None
+    plan: Plan | None = None
+
+
+def _fallback_candidate(day: datetime, config: Config) -> _WakeCandidate:
+    wake, deadline = _fallback_window(day, config)
+    morning = fallback_for_day(day, config.alarm.fallback_clock()).date()
+    return _WakeCandidate(day, morning, wake, deadline)
+
+
+def _owns_plan(day: datetime, end: datetime, plan: Plan) -> bool:
+    return day.astimezone(UTC) <= plan.event.start.astimezone(UTC) < end.astimezone(UTC)
+
+
+def _day_candidates(
+    day: datetime, plans: list[Plan], config: Config, *, now: datetime | None,
+    elapsed_morning: date | None,
+) -> list[_WakeCandidate]:
+    """Build candidates for one ownership window without selecting its wake."""
+    candidates = [_fallback_candidate(day, config)]
     lead = timedelta(minutes=config.alarm.wake_lead_minutes)
     now_utc = now.astimezone(UTC) if now is not None else None
-    day_end, _ = logical_day_bounds_nyc(day_start + timedelta(hours=36))
     blockers: list[Plan] = []
-    for p in plans:
-        if not (day_start.astimezone(UTC) <= p.event.start.astimezone(UTC)
-                < day_end.astimezone(UTC)):
+    for plan in plans:
+        start = plan.event.start.astimezone(UTC)
+        morning = to_nyc(start).date()
+        if morning == elapsed_morning:
             continue
-        prep = p.prep_at
-        if p.error is not None or prep is None:
-            if (
-                now_utc is not None
-                and p.error == "too_imminent"
-                and prep is not None
-                and p.leave_at is not None
-                and prep.astimezone(UTC) <= p.leave_at.astimezone(UTC) <= now_utc
-                and p.leave_at.astimezone(UTC) <= p.event.start.astimezone(UTC)
-            ):
-                pass  # Known past prep remains evidence of the first wake.
-            elif now_utc is not None and p.event.start.astimezone(UTC) <= now_utc:
-                prep = p.event.start  # Historical uncertainty cannot cap a future nap.
+        prep = plan.prep_at
+        if plan.error is not None or prep is None:
+            if (now_utc is not None and plan.error == "too_imminent"
+                    and prep is not None and plan.leave_at is not None
+                    and prep.astimezone(UTC) <= plan.leave_at.astimezone(UTC) <= min(now_utc, start)):
+                pass  # Known past prep remains evidence of an elapsed first wake.
+            elif now_utc is not None and start <= now_utc:
+                prep = start  # Historical uncertainty cannot cap a future nap.
             else:
-                blockers.append(p)
+                blockers.append(plan)
                 continue
         assert prep is not None
-        # Absolute arithmetic: same-zone datetime subtraction is wall-clock.
-        candidate = _first_alarm(p, config) if p.error is None else None
-        if candidate is None:
-            candidate = (prep.astimezone(UTC) - lead).astimezone(NYC_TZ)
-        deadline = _window_deadline(p, config)
-        # Compare like-for-like final deadlines for healthy windows. Prep-only
-        # and historical evidence keep their existing first-wake semantics.
-        if deadline is not None and selected_deadline is not None:
-            candidate_key, selected_key = deadline, selected_deadline
-        else:
-            candidate_key, selected_key = candidate, wake
-        if candidate_key.astimezone(UTC) < selected_key.astimezone(UTC):
-            wake, first, selected_deadline = candidate, p, deadline
+        deadline = _window_deadline(plan, config)
+        wake = (_window_start(deadline, config) if deadline is not None
+                else (prep.astimezone(UTC) - lead).astimezone(NYC_TZ))
+        candidates.append(_WakeCandidate(day, morning, wake, deadline, plan))
     if blockers:
         raise _IncompletePlanningError(blockers)
-    return wake, first
+    return candidates
+
+
+def _first_by_morning(
+    candidates: list[_WakeCandidate], now: datetime | None, elapsed_morning: date | None,
+) -> list[_WakeCandidate]:
+    now_utc = now.astimezone(UTC) if now is not None else None
+    groups: dict[date, list[_WakeCandidate]] = {}
+    for candidate in candidates:
+        if candidate.morning == elapsed_morning:
+            continue
+        # An elapsed appointment spilling from the preceding owner is not by
+        # itself evidence of a published wake. Normal same-day history still
+        # bounds its morning; the durable watermark covers published early wakes.
+        if (now_utc is not None and candidate.plan is not None
+                and candidate.morning != to_nyc(candidate.owner).date()
+                and candidate.wake.astimezone(UTC) <= now_utc):
+            continue
+        groups.setdefault(candidate.morning, []).append(candidate)
+
+    first: list[_WakeCandidate] = []
+    for _, morning in sorted(groups.items()):
+        # Compare all windows (calendar and fallback) by effective final first.
+        # Prep-only and historical bounds then compete by first ring, as before.
+        windows = [c for c in morning if c.deadline is not None]
+        if windows:
+            window = min(windows, key=lambda c: (c.deadline or c.wake).astimezone(UTC))
+            morning = [c for c in morning if c.deadline is None or c is window]
+        first.append(min(morning, key=lambda c: c.wake.astimezone(UTC)))
+    return first
+
+
+def wake_for_day(
+    day_start: datetime, plans: list[Plan], config: Config, *, now: datetime | None = None,
+    elapsed_morning: date | None = None,
+) -> tuple[datetime, Plan | None]:
+    """Compatibility view of first wake from a single ownership window."""
+    _, day_end = logical_day_window(day_start)
+    owned = [p for p in plans if _owns_plan(day_start, day_end, p)]
+    candidates = _day_candidates(day_start, owned, config, now=now, elapsed_morning=elapsed_morning)
+    first = _first_by_morning(candidates, now, elapsed_morning)
+    selected = next((c for c in first if now is None or c.wake.astimezone(UTC) > now.astimezone(UTC)),
+                    first[0] if first else candidates[0])
+    return selected.wake, selected.plan
 
 
 def _compute_wake(
@@ -274,149 +319,141 @@ def _compute_wake(
     now: datetime,
     plans_for_day: PlansProvider,
     manual: ManualWake | None = None,
+    *, elapsed_morning: date | None = None,
 ) -> WakeResult:
     """Compute the next morning wake.
 
-    Both days are planned: today's wake wins while future, and the nap cap
-    considers unadvanced timings across today and tomorrow, extending to
-    the third logical day only when both wakes have elapsed (possible with an
-    early event and a large lead). Incomplete planning in any fetched day raises
-    rather than publishing a potentially unsafe later fallback.
+    Fetch by planning-day ownership but arbitrate split civil mornings together.
+    The nap cap still sees all fetched unadvanced timings, even after the wake
+    for that morning has elapsed. Search a third planning day if needed.
+    Incomplete planning is passed to the publication safety path.
     """
     now_utc = now.astimezone(UTC)
-    today_start, _ = logical_day_bounds_nyc(now)
+    today_start, tomorrow_start = logical_day_window(now)
     warnings: list[str] = []
     other_failure = False
     location_blockers: set[str] = set()
-    conflicts: dict[datetime, str] = {}
+    all_plans: list[Plan] = []
+    candidates: list[_WakeCandidate] = []
 
-    def fetch(day: datetime) -> list[Plan]:
+    def collect(day: datetime) -> None:
         nonlocal other_failure
+        _, end = logical_day_window(day)
         try:
-            end, _ = logical_day_bounds_nyc(day + timedelta(hours=36))
-            return [p for p in plans_for_day(day) if
-                    day.astimezone(UTC) <= p.event.start.astimezone(UTC) < end.astimezone(UTC)]
+            plans = [p for p in plans_for_day(day) if _owns_plan(day, end, p)]
         except Exception as exc:  # noqa: BLE001 — planner failure must enter safety recovery
             warnings.append(f"Alarm planning failed ({type(exc).__name__}); degraded computation")
             other_failure = True
-            return []
-
-    def select(day: datetime, plans: list[Plan]) -> tuple[datetime, Plan | None]:
-        nonlocal other_failure
+            plans = []
+        all_plans.extend(plans)
         try:
-            wake, plan = wake_for_day(day, plans, config, now=now)
+            candidates.extend(_day_candidates(day, plans, config, now=now,
+                                              elapsed_morning=elapsed_morning))
         except _IncompletePlanningError as exc:
             for reason in exc.reasons:
                 warnings.append(f"Alarm planning incomplete; degraded computation (cause={reason})")
                 other_failure |= reason != "location_unresolved"
             location_blockers.update(exc.location_blockers)
-            wake, _ = _fallback_window(day, config)
-            plan = None
+            candidates.append(_fallback_candidate(day, config))
         except AlarmError:
             warnings.append("Alarm planning incomplete; degraded computation")
             other_failure = True
-            wake, _ = _fallback_window(day, config)
-            plan = None
-        if manual is not None and manual.deadline_at.astimezone(UTC) > now_utc:
-            manual_day, _ = logical_day_bounds_nyc(manual.deadline_at)
-            if manual_day == day:
-                # Prep-only/virtual alarms must not mask another event's real
-                # departure deadline when competing with manual intent.
-                departures = [
-                    (candidate_deadline, candidate)
-                    for candidate in plans
-                    if (candidate_deadline := _window_deadline(candidate, config)) is not None
-                    and candidate_deadline.astimezone(UTC) > now_utc
-                ]
-                calendar = min(departures, key=lambda item: item[0].astimezone(UTC), default=None)
-                deadline, plan = calendar if calendar is not None else (None, None)
-                # Only a real calendar deadline competes, never the noon cap.
-                earlier = deadline is not None and deadline.astimezone(UTC) < manual.deadline_at.astimezone(UTC)
-                if earlier:
-                    conflicts[day] = "Manual deadline conflicts with an earlier calendar deadline" + (
-                        "; force selects manual" if manual.force else "; calendar selected"
-                    )
-                if not earlier or manual.force:
-                    return manual_first_alarm(manual, config), None
-                if plan is not None:
-                    return (_first_alarm(plan, config) or wake), plan
-        return wake, plan
+            candidates.append(_fallback_candidate(day, config))
 
-    today_plans = fetch(today_start)
-    tomorrow_start, _ = logical_day_bounds_nyc(today_start + timedelta(hours=36))
-    tomorrow_plans = fetch(tomorrow_start)
-    # Even after today's fallback, today's afternoon prep still caps naps.
-    # Validate both snapshots so partial planning never clears that cap.
-    tomorrow_wake, tomorrow_plan = select(tomorrow_start, tomorrow_plans)
-    wake, plan = select(today_start, today_plans)
+    def next_automatic() -> _WakeCandidate | None:
+        return next((c for c in _first_by_morning(candidates, now, elapsed_morning)
+                     if c.wake.astimezone(UTC) > now_utc), None)
 
-    def usable(wake_at: datetime, day: datetime) -> bool:
-        return wake_at.astimezone(UTC) > now_utc or (
-            manual is not None and manual.deadline_at.astimezone(UTC) > now_utc
-            and logical_day_bounds_nyc(manual.deadline_at)[0] == day
-        )
-    day_start = today_start
-    if not usable(wake, day_start):
-        wake, plan = tomorrow_wake, tomorrow_plan
-        day_start = tomorrow_start
-    all_plans = [*today_plans, *tomorrow_plans]
-    if not usable(wake, day_start):
-        # An early tomorrow event minus a large lead can already be past tonight.
-        # Search one more logical day, still validating every fetched snapshot.
-        day_start, _ = logical_day_bounds_nyc(tomorrow_start + timedelta(hours=36))
-        later_plans = fetch(day_start)
-        wake, plan = select(day_start, later_plans)
-        all_plans.extend(later_plans)
-    if not usable(wake, day_start):
+    def eligible_manual(last_owner: datetime) -> _WakeCandidate | None:
+        if manual is None or manual.deadline_at.astimezone(UTC) <= now_utc:
+            return None
+        owner, _ = logical_day_window(manual.deadline_at)
+        if owner > last_owner:
+            return None
+        return _WakeCandidate(owner, to_nyc(manual.deadline_at).date(),
+                              manual_first_alarm(manual, config), manual.deadline_at)
+
+    collect(today_start)
+    collect(tomorrow_start)
+    automatic, intent = next_automatic(), eligible_manual(tomorrow_start)
+    if automatic is None and intent is None:
+        _, later = logical_day_window(tomorrow_start)
+        collect(later)
+        automatic, intent = next_automatic(), eligible_manual(later)
+
+    bound_manual = None
+    if intent is not None and manual is not None and (
+        automatic is None or intent.morning <= automatic.morning
+    ):
+        # A manual final can still be active after its first ring elapsed.
+        # Only a live calendar departure for the same morning can displace it.
+        bound_manual = manual
+        effective_manual = manual.deadline_at.astimezone(UTC)
+        departures = [
+            (deadline.astimezone(UTC), plan) for plan in all_plans
+            if to_nyc(plan.event.start).date() == intent.morning
+            and (deadline := _window_deadline(plan, config)) is not None
+            and now_utc < deadline.astimezone(UTC) < effective_manual
+        ]
+        calendar = min(departures, key=lambda item: item[0], default=None)
+        selected = intent
+        if calendar is not None:
+            other_failure = True
+            warnings.append("Manual deadline conflicts with an earlier calendar deadline" + (
+                "; force selects manual" if manual.force else "; calendar selected"
+            ))
+            if not manual.force:
+                deadline, plan = calendar
+                owner, _ = logical_day_window(plan.event.start)
+                selected = _WakeCandidate(owner, intent.morning, _window_start(deadline, config),
+                                          deadline, plan)
+    elif automatic is not None:
+        selected = automatic
+    else:
+        if warnings:
+            raise _DegradedComputationError("; ".join(dict.fromkeys(warnings)),
+                                             frozenset(location_blockers) if not other_failure
+                                             else frozenset())
         raise AlarmError("no future wake in three logical days")
 
     # Nap cap: unadvanced window start or prep minus lead, independent of waking.
     nxt = _earliest_alarm_plan(all_plans, config, after=now)
     from commutecompass.format import _sanitize_text
 
-    deadline: datetime | None = None
-    deadline_source: Literal["calendar", "fallback", "manual"] | None = None
-    if plan is not None and _same_instant(_first_alarm(plan, config), wake):
-        deadline = _window_deadline(plan, config)
-        if deadline is not None:
-            deadline_source = "calendar"
-    elif plan is None:
-        _, deadline = _fallback_window(day_start, config)
-        if deadline is not None:
-            deadline_source = "fallback"
-    bound_manual = manual if (manual is not None
-        and manual.deadline_at.astimezone(UTC) > now_utc
-        and logical_day_bounds_nyc(manual.deadline_at)[0] == day_start) else None
-    is_manual = bound_manual is not None and plan is None
-    if bound_manual is not None and day_start in conflicts:
-        warnings.append(conflicts[day_start])
-        other_failure = True
+    is_manual = bound_manual is not None and selected.plan is None
+    source: Literal["manual", "calendar", "fallback"] = (
+        "manual" if is_manual else "calendar" if selected.plan is not None else "fallback"
+    )
     warning = "; ".join(dict.fromkeys(warnings)) or None
     blockers = frozenset(location_blockers) if not other_failure else frozenset()
     if warning and bound_manual is None:
         raise _DegradedComputationError(warning, blockers)
-    if is_manual and bound_manual is not None:
-        deadline = bound_manual.deadline_at
-        deadline_source = "manual"
+    deadline = selected.deadline
     return WakeResult(
-        wake_at=to_nyc(wake),
-        day=to_nyc(day_start).date(),
-        source="manual" if is_manual else "calendar" if plan is not None else "fallback",
-        plan=plan,
+        wake_at=to_nyc(selected.wake),
+        day=selected.owner.date(),
+        source=source,
+        plan=selected.plan,
         next_prep_at=nxt[1] if nxt is not None else None,
         next_event=_sanitize_text(nxt[0].event.title) if nxt is not None else "",
         deadline_at=to_nyc(deadline) if deadline is not None else None,
         warning=warning,
         manual_deadline_at=bound_manual.deadline_at if bound_manual else None,
-        deadline_source=deadline_source,
+        deadline_source=source if deadline is not None else None,
         manual_snoozes=bound_manual.manual_snoozes if is_manual and bound_manual else None,
         _location_blockers=blockers,
+        _morning=selected.morning,
     )
 
 
-def _stored_result(result: WakeResult) -> dict[str, object]:
+def _stored_result(result: WakeResult, manual: ManualWake | None) -> dict[str, object]:
+    event_start = result.plan.event.start if result.plan is not None else result._event_start_at
     return {
         "wake_at": result.wake_at.isoformat(), "day": result.day.isoformat(),
+        "morning": result._morning.isoformat() if result._morning is not None else None,
+        "event_start_at": event_start.isoformat() if event_start is not None else None,
+        "manual_version": (manual._version if result.manual_deadline_at is not None
+                           and manual is not None else None),
         "source": result.source, "next_event": result.next_event,
         "next_prep_at": result.next_prep_at.isoformat() if result.next_prep_at else None,
         "deadline_at": result.deadline_at.isoformat() if result.deadline_at else None,
@@ -464,9 +501,11 @@ def _retained(config: Config, now: datetime, manual: ManualWake | None) -> WakeR
             return None
         if data.get("source") == "manual" and bound is None:
             return None
+        manual_version = data.get("manual_version")
         if bound is not None and (manual is None
                 or not _same_instant(bound, manual.deadline_at)
-                or bound.astimezone(UTC) <= now.astimezone(UTC)):
+                or bound.astimezone(UTC) <= now.astimezone(UTC)
+                or (manual_version is not None and manual_version != manual._version)):
             return None
         deadline = stamp("deadline_at")
         expected_lead = (timedelta(seconds=count * MANUAL_SNOOZE_SECONDS) if count is not None
@@ -489,11 +528,33 @@ def _retained(config: Config, now: datetime, manual: ManualWake | None) -> WakeR
             deadline_source = "fallback"
         elif origin == "manual":
             deadline_source = "manual"
-        return WakeResult(wake, date.fromisoformat(str(data["day"])), "retained",
+        day = date.fromisoformat(str(data["day"]))
+        event_start = stamp("event_start_at")
+        morning = date.fromisoformat(str(data["morning"])) if data.get("morning") else None
+        anchor = event_start
+        if origin == "manual":
+            anchor = bound
+        elif origin == "fallback":
+            anchor = deadline or wake
+            if deadline is not None:
+                anchor = (deadline.astimezone(UTC)
+                          + timedelta(minutes=config.alarm.window.prep_advance_minutes))
+        elif anchor is None:
+            # Legacy calendar records have no start instant. A wake or final
+            # deadline can precede the event's owner; retain that label unless
+            # the best available anchor itself fell on the recorded civil date.
+            candidate = to_nyc(deadline or wake)
+            if candidate.date() == day:
+                anchor = candidate
+        if anchor is not None:
+            day = logical_day_window(anchor)[0].date()
+        return WakeResult(wake, day, "retained",
                           next_prep_at=stamp("next_prep_at"),
                           next_event=str(data.get("next_event", "")),
                           deadline_at=deadline, manual_deadline_at=bound,
-                          deadline_source=deadline_source, manual_snoozes=count)
+                          deadline_source=deadline_source, manual_snoozes=count,
+                          _event_start_at=event_start,
+                          _morning=morning or (to_nyc(anchor).date() if anchor is not None else day))
     except Exception:  # noqa: BLE001 — corrupt/unavailable state must not prevent fallback
         logger.warning("Could not read a valid retained alarm")
         return None
@@ -508,15 +569,28 @@ def compute_wake(
     Failure never clears a valid future alarm. This function performs reads only;
     publication owns warnings and persistence of successful HA writes.
     """
+    from commutecompass.alarm_state import elapsed_early_morning, load_last_publish
+
+    elapsed_morning = None
+    try:
+        prior = load_last_publish(config)
+        if prior is not None:
+            elapsed_morning = elapsed_early_morning(prior, now)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        logger.warning("Could not read elapsed wake history")
+
     def prefer_retained(warning: str, blockers: frozenset[str]) -> WakeResult | None:
         retained = _retained(config, now, manual)
         if retained is None:
             return None
+        retained_morning = retained._morning or retained.day
+        if retained_morning == elapsed_morning and retained.manual_deadline_at is None:
+            return None
         if manual is not None and manual.deadline_at.astimezone(UTC) > now.astimezone(UTC):
-            manual_day = logical_day_bounds_nyc(manual.deadline_at)[0].date()
-            if retained.day > manual_day:
+            manual_morning = to_nyc(manual.deadline_at).date()
+            if retained_morning > manual_morning:
                 return None
-            if retained.day == manual_day:
+            if retained_morning == manual_morning:
                 if (manual.force or retained.deadline_source != "calendar"
                         or retained.deadline_at is None
                         or retained.deadline_at.astimezone(UTC) >= manual.deadline_at.astimezone(UTC)):
@@ -528,7 +602,7 @@ def compute_wake(
                        _location_blockers=blockers)
 
     try:
-        result = _compute_wake(config, now, plans_for_day, manual)
+        result = _compute_wake(config, now, plans_for_day, manual, elapsed_morning=elapsed_morning)
         if result.warning and "degraded computation" in result.warning:
             retained = prefer_retained(result.warning, result._location_blockers)
             if retained is not None:
@@ -541,12 +615,10 @@ def compute_wake(
         retained = prefer_retained(warning, blockers)
         if retained is not None:
             return retained
-        today, _ = logical_day_bounds_nyc(now)
-        tomorrow, _ = logical_day_bounds_nyc(today + timedelta(hours=36))
+        today, tomorrow = logical_day_window(now)
         if (manual is not None and manual.deadline_at.astimezone(UTC) > now.astimezone(UTC)
-                and logical_day_bounds_nyc(manual.deadline_at)[0].astimezone(UTC)
-                <= tomorrow.astimezone(UTC)):
-            manual_day, _ = logical_day_bounds_nyc(manual.deadline_at)
+                and logical_day_window(manual.deadline_at)[0] <= tomorrow):
+            manual_day, _ = logical_day_window(manual.deadline_at)
             return WakeResult(
                 manual_first_alarm(manual, config), manual_day.date(), "manual",
                 deadline_at=manual.deadline_at, manual_deadline_at=manual.deadline_at,
@@ -554,9 +626,22 @@ def compute_wake(
                 warning=warning + "; publishing usable manual deadline",
                 _location_blockers=blockers,
             )
-        wake, deadline = _fallback_window(tomorrow, config)
+        # An early fallback used to belong to tomorrow but is now part of
+        # today's planning day. On degraded reads, keep its upcoming civil
+        # occurrence rather than skipping ahead by 24 hours.
+        fallback_day = tomorrow
+        today_wake, today_deadline = _fallback_window(today, config)
+        civil_fallback = fallback_for_day(today, config.alarm.fallback_clock())
+        if (civil_fallback.date() == tomorrow.date() and civil_fallback.date() != elapsed_morning
+                and today_wake.astimezone(UTC) > now.astimezone(UTC)):
+            fallback_day, wake, deadline = today, today_wake, today_deadline
+        else:
+            if fallback_for_day(fallback_day, config.alarm.fallback_clock()).date() == elapsed_morning:
+                _, fallback_day = logical_day_window(fallback_day)
+            wake, deadline = _fallback_window(fallback_day, config)
         return WakeResult(
-            wake, tomorrow.date(), "fallback", deadline_at=deadline,
+            wake, fallback_day.date(), "fallback", deadline_at=deadline,
+            _morning=fallback_for_day(fallback_day, config.alarm.fallback_clock()).date(),
             deadline_source="fallback" if deadline is not None else None,
             warning=warning + "; using next logical day's configured fallback",
             _location_blockers=blockers,
@@ -619,7 +704,7 @@ def _retain_live_on_upgrade(
                     return result
         if wake is None or wake.astimezone(UTC) <= now.astimezone(UTC):
             return result
-        day, _ = logical_day_bounds_nyc(deadline or wake)
+        day, _ = logical_day_window(deadline or wake)
         return WakeResult(wake, day.date(), "retained", next_prep_at=next_prep,
                           deadline_at=deadline, manual_snoozes=count,
                           deadline_source="manual" if count is not None else None,
@@ -673,7 +758,7 @@ def _default_provider(
         key = to_nyc(day_start).date()
         if key in planned:
             return list(planned[key])
-        _, day_end = logical_day_bounds_nyc(day_start)
+        _, day_end = logical_day_window(day_start)
         # Stored morning plans are not a complete calendar snapshot (new events
         # may have arrived). Fetch both days even after today's fallback so HA's
         # nap cap cannot silently lose an afternoon prep.
@@ -822,7 +907,6 @@ _WARNING_MAX_ATTEMPTS = 3
 def _warning_outcome(result: WakeResult) -> str:
     """Compare effective HA timing, not a change from fallback to retaining it."""
     return json.dumps([
-        result.day.isoformat(),
         *[at.astimezone(UTC).isoformat() if at is not None else None for at in (
             result.wake_at, result.deadline_at, result.next_prep_at, result.manual_deadline_at,
         )],
@@ -864,8 +948,13 @@ def _claim_location_warning(store: Store, result: WakeResult, now: datetime) -> 
             return None
 
         seen: set[str] = set(json.loads(row[2])) if row is not None else set()
+        previous = json.loads(row[1]) if row is not None and row[1] is not None else None
+        # The previous format prefixed the logical date; don't redeliver a
+        # warning merely because the cutoff relabeled the same alarm.
+        if isinstance(previous, list) and len(previous) == 6:
+            previous = previous[1:]
         attempts = 1
-        if row is not None and row[1] == outcome and result._location_blockers <= seen:
+        if row is not None and previous == json.loads(outcome) and result._location_blockers <= seen:
             if row[5] or row[3] >= _WARNING_MAX_ATTEMPTS or row[4] > observed_at:
                 conn.execute("UPDATE alarm_location_warning SET observed_at = ? WHERE id = 1",
                              (observed_at,))
@@ -956,7 +1045,7 @@ def publish(
 
     def record_success() -> None:
         try:
-            save_last_publish(config, _stored_result(result))
+            save_last_publish(config, _stored_result(result, manual), observed_at=_now)
             if result.manual_deadline_at is not None:
                 bind_manual(config, result.wake_at,
                             result.deadline_at or result.manual_deadline_at,

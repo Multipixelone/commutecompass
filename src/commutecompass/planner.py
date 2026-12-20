@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from commutecompass.config import Config
 from commutecompass.geocode import GeocodeResult
 from commutecompass.llm import OpencodeGoClient
-from commutecompass.models import Event, Origin, Plan, Route, ZoneInfo
+from commutecompass.models import Event, Origin, Plan, ResolvedLocation, Route, ZoneInfo
 from commutecompass.timeutil import now_nyc
 from commutecompass.venues import VenueRegistry
 
 if TYPE_CHECKING:
+    from commutecompass.realtime import RealtimeDelay
     from commutecompass.store import Store
+    from commutecompass.weather import WeatherBuffer
 
 
 def _matching_override(event: Event, config: Config) -> str | None:
@@ -147,6 +150,143 @@ def strip_gtfs_identity(route: Route) -> Route:
     })
 
 
+def classify_event(
+    event: Event,
+    config: Config,
+    venues: VenueRegistry,
+    destination_rule: Callable[[Event], tuple[str | None] | None],
+    ha_zones: dict[str, ZoneInfo] | None = None,
+) -> Event:
+    """Resolve classification from current, caller-supplied policy and event inputs."""
+    # Step 0: recover the calendar's own classification.  Stored events carry
+    # it in ``calendar_virtual`` (``virtual`` there is the previous effective
+    # value), so replans after a rule edit/forget start from the source state.
+    calendar_virtual = (
+        event.calendar_virtual if event.calendar_virtual is not None else event.virtual
+    )
+    override_location = _matching_override(event, config)
+    previous_effective = event.location_effective
+    event = event.model_copy(update={
+        "calendar_virtual": calendar_virtual,
+        "virtual": calendar_virtual,
+        "location_overridden": override_location is not None,
+        "location_effective": None,
+    })
+
+    # Step 1: decide the destination.  Precedence: configured override, then
+    # the user's clarification decision, then the calendar itself.
+    remote: bool
+    if override_location is not None:
+        raw_location = override_location
+        # Baseline semantics: a configured override is an explicit physical
+        # destination and is always routed, whatever its text looks like.
+        remote = False
+    else:
+        decision = destination_rule(event)
+        if decision is not None:
+            if decision[0] is None:
+                raw_location = event.location_raw or ""
+                remote = True
+            else:
+                raw_location = decision[0]
+                remote = False
+        else:
+            raw_location = event.location_raw or ""
+            # Automatic remote labels never override a named venue/zone.
+            remote = calendar_virtual and not _names_known_place(
+                raw_location, venues, ha_zones,
+            )
+
+    # Retain the named destination without overwriting the calendar's raw value.
+    update: dict[str, object] = {"location_effective": raw_location, "virtual": remote}
+    # A stored resolution belongs to the previous destination; drop it when
+    # the event is now remote or its destination changed so error plans
+    # never display a stale place.
+    if remote or raw_location != previous_effective:
+        update["location_resolved"] = None
+    return event.model_copy(update=update)
+
+
+
+def remote_plan(event: Event, config: Config) -> Plan:
+    """Prepare a classified remote event without inventing a departure."""
+    prep_at = datetime.fromtimestamp(
+        event.start.timestamp() - config.prep.virtual_prep_minutes * 60,
+        tz=event.start.tzinfo,
+    )
+    return Plan(event=event, prep_at=prep_at)
+
+
+
+def routed_plan(
+    event: Event, config: Config, resolved: ResolvedLocation, route: Route, *,
+    weather: WeatherBuffer, realtime: RealtimeDelay, clock: Callable[[], datetime],
+) -> Plan:
+    """Apply the planner's existing route and buffered prepare/leave timing."""
+    from commutecompass.routing import route_timing
+
+    timing = route_timing(route)
+    if timing.duration_seconds is None:
+        return Plan(
+            event=event.model_copy(update={"location_resolved": resolved}),
+            route=route,
+            error="no_route",
+        )
+    buffer_minutes = config.prep.safety_buffer_minutes + weather.minutes + realtime.minutes
+    buffer = timedelta(minutes=buffer_minutes)
+    prep = timedelta(minutes=config.prep.prep_minutes)
+
+    # Transit schedules may arrive well before event.start. Working backwards
+    # from the event would then miss the selected train. Cached timestamps must
+    # not anchor a new alarm; their duration still supports an approximate plan.
+    departure = (
+        timing.depart_at
+        if timing.depart_at is not None and not route.approximate
+        else datetime.fromtimestamp(
+            event.start.timestamp() - timing.duration_seconds, tz=event.start.tzinfo,
+        )
+    )
+    # Timestamp arithmetic preserves elapsed minutes across DST transitions.
+    leave_at = datetime.fromtimestamp(
+        departure.timestamp() - buffer.total_seconds(), tz=departure.tzinfo,
+    )
+    prep_at = datetime.fromtimestamp(
+        leave_at.timestamp() - prep.total_seconds(), tz=leave_at.tzinfo,
+    )
+
+    # Too-imminent guard: if leave_at is already in the past, the event was
+    # added to the calendar after the user would have needed to depart.
+    # Emit a structured error so the digest / chat surface can tell the user
+    # rather than silently storing a Plan with past times that will never fire.
+    if leave_at.timestamp() < clock().timestamp():
+        return Plan(
+            event=event.model_copy(update={"location_resolved": resolved}),
+            route=route,
+            leave_at=leave_at,
+            prep_at=prep_at,
+            error="too_imminent",
+            depart_at=departure,
+            leave_buffer_minutes=buffer_minutes,
+            weather_buffer_minutes=weather.minutes,
+            weather_reason=weather.reason,
+            realtime_buffer_minutes=realtime.minutes,
+            realtime_reason=realtime.reason,
+        )
+
+    return Plan(
+        event=event.model_copy(update={"location_resolved": resolved}),
+        route=route,
+        leave_at=leave_at,
+        prep_at=prep_at,
+        depart_at=departure,
+        leave_buffer_minutes=buffer_minutes,
+        weather_buffer_minutes=weather.minutes,
+        weather_reason=weather.reason,
+        realtime_buffer_minutes=realtime.minutes,
+        realtime_reason=realtime.reason,
+    )
+
+
 def plan_event(
     event: Event,
     config: Config,
@@ -172,64 +312,17 @@ def plan_event(
     from commutecompass import clarification
     from commutecompass.geocode import geocode
     from commutecompass.resolver import resolve
-    from commutecompass.routing import estimate_route, plan_route, route_cache_key, route_timing
+    from commutecompass.routing import estimate_route, plan_route, route_cache_key
 
-    # Step 0: recover the calendar's own classification.  Stored events carry
-    # it in ``calendar_virtual`` (``virtual`` there is the previous effective
-    # value), so replans after a rule edit/forget start from the source state.
-    calendar_virtual = (
-        event.calendar_virtual if event.calendar_virtual is not None else event.virtual
-    )
-    override_location = _matching_override(event, config)
-    previous_effective = event.location_effective
-    event = event.model_copy(update={
-        "calendar_virtual": calendar_virtual,
-        "virtual": calendar_virtual,
-        "location_overridden": override_location is not None,
-        "location_effective": None,
-    })
+    def destination_rule(normalized: Event) -> tuple[str | None] | None:
+        rule = clarification.lookup(store, normalized)
+        return (rule.destination,) if rule is not None else None
 
-    # Step 1: decide the destination.  Precedence: configured override, then
-    # the user's clarification decision, then the calendar itself.
-    remote: bool
-    if override_location is not None:
-        raw_location = override_location
-        # Baseline semantics: a configured override is an explicit physical
-        # destination and is always routed, whatever its text looks like.
-        remote = False
-    else:
-        rule = clarification.lookup(store, event)
-        if rule is not None:
-            if rule.destination is None:
-                raw_location = event.location_raw or ""
-                remote = True
-            else:
-                raw_location = rule.destination
-                remote = False
-        else:
-            raw_location = event.location_raw or ""
-            # Automatic remote labels never override a named venue/zone.
-            remote = calendar_virtual and not _names_known_place(
-                raw_location, venues, ha_zones,
-            )
-
-    # Retain the named destination without overwriting the calendar's raw value.
-    update: dict[str, object] = {"location_effective": raw_location, "virtual": remote}
-    # A stored resolution belongs to the previous destination; drop it when
-    # the event is now remote or its destination changed so error plans
-    # never display a stale place.
-    if remote or raw_location != previous_effective:
-        update["location_resolved"] = None
-    event = event.model_copy(update=update)
-
-    # Remote: no commute, just a get-ready time (drives the prep ping and the
-    # wake alarm).  Explicit physical destinations fall through to routing.
-    if remote:
-        prep_at = datetime.fromtimestamp(
-            event.start.timestamp() - config.prep.virtual_prep_minutes * 60,
-            tz=event.start.tzinfo,
-        )
-        return Plan(event=event, prep_at=prep_at)
+    event = classify_event(event, config, venues, destination_rule, ha_zones)
+    if event.virtual:
+        return remote_plan(event, config)
+    raw_location = event.location_effective
+    assert raw_location is not None
 
     # Determine travel mode (CLI > event > location-based config > default)
     mode: Literal["transit", "driving", "walking", "bicycling"] = (
@@ -291,63 +384,4 @@ def plan_event(
     # never moves the leave time later.  Fail-open: zero on any error.
     rt = _realtime_delay(route, event.start, config.realtime)
 
-    timing = route_timing(route)
-    if timing.duration_seconds is None:
-        return Plan(
-            event=event.model_copy(update={"location_resolved": resolved}),
-            route=route,
-            error="no_route",
-        )
-    buffer_minutes = config.prep.safety_buffer_minutes + wx.minutes + rt.minutes
-    buffer = timedelta(minutes=buffer_minutes)
-    prep = timedelta(minutes=config.prep.prep_minutes)
-
-    # Transit schedules may arrive well before event.start. Working backwards
-    # from the event would then miss the selected train. Cached timestamps must
-    # not anchor a new alarm; their duration still supports an approximate plan.
-    departure = (
-        timing.depart_at
-        if timing.depart_at is not None and not route.approximate
-        else datetime.fromtimestamp(
-            event.start.timestamp() - timing.duration_seconds, tz=event.start.tzinfo,
-        )
-    )
-    # Timestamp arithmetic preserves elapsed minutes across DST transitions.
-    leave_at = datetime.fromtimestamp(
-        departure.timestamp() - buffer.total_seconds(), tz=departure.tzinfo,
-    )
-    prep_at = datetime.fromtimestamp(
-        leave_at.timestamp() - prep.total_seconds(), tz=leave_at.tzinfo,
-    )
-
-    # Too-imminent guard: if leave_at is already in the past, the event was
-    # added to the calendar after the user would have needed to depart.
-    # Emit a structured error so the digest / chat surface can tell the user
-    # rather than silently storing a Plan with past times that will never fire.
-    if leave_at.timestamp() < now_nyc().timestamp():
-        return Plan(
-            event=event.model_copy(update={"location_resolved": resolved}),
-            route=route,
-            leave_at=leave_at,
-            prep_at=prep_at,
-            error="too_imminent",
-            depart_at=departure,
-            leave_buffer_minutes=buffer_minutes,
-            weather_buffer_minutes=wx.minutes,
-            weather_reason=wx.reason,
-            realtime_buffer_minutes=rt.minutes,
-            realtime_reason=rt.reason,
-        )
-
-    return Plan(
-        event=event.model_copy(update={"location_resolved": resolved}),
-        route=route,
-        leave_at=leave_at,
-        prep_at=prep_at,
-        depart_at=departure,
-        leave_buffer_minutes=buffer_minutes,
-        weather_buffer_minutes=wx.minutes,
-        weather_reason=wx.reason,
-        realtime_buffer_minutes=rt.minutes,
-        realtime_reason=rt.reason,
-    )
+    return routed_plan(event, config, resolved, route, weather=wx, realtime=rt, clock=now_nyc)

@@ -1,0 +1,188 @@
+"""Calendar range evidence with explicit pagination and loss accounting."""
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+from hashlib import sha256
+from typing import cast
+
+from commutecompass.calendar_client import CalendarClient, _is_virtual_only
+from commutecompass.config import CalendarSpec
+from commutecompass.models import Event
+
+from .evidence import TTL, as_utc
+from .projection import Commitment, SourceObservation, WakingDay
+
+MAX_PAGES = 32
+MAX_EVENTS = 256
+
+
+@dataclass(frozen=True, slots=True)
+class Timing:
+    observed_at: datetime
+    expires_at: datetime
+    commitment: Commitment
+
+
+def commitment_id(event: Event) -> str:
+    # Google's expanded instance ID identifies the occurrence independently
+    # of its current title and times. Include the calendar namespace.
+    identity = json.dumps([event.calendar_id, event.id], separators=(",", ":")).encode("utf-8")
+    return sha256(identity).hexdigest()
+
+
+def query_end(day: WakingDay, max_prep_lead: timedelta | None) -> datetime:
+    return day.end + (max_prep_lead if max_prep_lead is not None else timedelta())
+
+
+def decode_event(item: object, calendar: CalendarSpec) -> Event | None:
+    if not isinstance(item, dict):
+        raise TypeError("invalid calendar item")
+    status = item.get("status", "confirmed")
+    item_id, start, end = item.get("id"), item.get("start"), item.get("end")
+    if status == "cancelled" and isinstance(item_id, str) and item_id.strip():
+        return None
+    if status not in ("confirmed", "tentative"):
+        raise ValueError("invalid calendar item status or cancellation")
+    if (
+        not isinstance(item_id, str) or not item_id.strip()
+        or not isinstance(start, dict) or not isinstance(end, dict)
+    ):
+        raise ValueError("missing calendar item identity or bounds")
+    if "date" in start or "date" in end:
+        if (
+            "dateTime" not in start and "dateTime" not in end
+            and _all_day_date(start.get("date")) < _all_day_date(end.get("date"))
+        ):
+            return None  # Existing planner excludes valid all-day events.
+        raise ValueError("inconsistent all-day bounds")
+    begin, finish = _event_instant(start), _event_instant(end)
+    if as_utc(begin) >= as_utc(finish):
+        raise ValueError("invalid event duration")
+    series = item.get("recurringEventId")
+    if series is not None and (not isinstance(series, str) or not series.strip()):
+        raise ValueError("invalid recurring series")
+    return Event(
+        id=item_id, calendar_id=calendar.id, calendar_name=calendar.name,
+        title=item.get("summary", "(No title)"), start=begin, end=finish,
+        location_raw=item.get("location"), virtual=_is_virtual_only(item), recurring_event_id=series,
+    )
+
+
+def _all_day_date(value: object) -> date:
+    if not isinstance(value, str):
+        raise TypeError("invalid all-day date")
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise ValueError("invalid all-day date")
+    return parsed
+
+
+def _event_instant(item: Mapping[str, object]) -> datetime:
+    value = item.get("dateTime")
+    if not isinstance(value, str) or datetime.fromisoformat(value).utcoffset() is None:
+        raise ValueError("calendar needs an explicit offset to establish an instant")
+    return CalendarClient._parse_event_datetime(value)
+
+
+def observe_calendar(
+    calendar: CalendarSpec, day: WakingDay, max_prep_lead: timedelta | None, *,
+    fetch_page: Callable[[datetime, datetime, str | None], object],
+    plan: Callable[[Event], Timing | None], clock: Callable[[], datetime],
+) -> SourceObservation:
+    """Fetch all pages within bounds or downgrade; provider records never go on wire."""
+    observed = as_utc(clock())
+    expires = observed + TTL
+    horizon = query_end(day, max_prep_lead)
+    # Google ignores fractional seconds in list bounds; round inward-proof upper
+    # bound outwards, then compare exact instants locally.
+    ceiling = horizon.replace(microsecond=0)
+    if ceiling < horizon:
+        ceiling += timedelta(seconds=1)
+    complete = max_prep_lead is not None
+    events: dict[str, Event] = {}
+    conflicted: set[str] = set()
+    next_token: str | None = None
+    seen_tokens: set[str] = set()
+    got_page = False
+    count = 0
+    for _ in range(MAX_PAGES):
+        try:
+            page = fetch_page(day.start, ceiling, next_token)
+        except Exception:  # noqa: BLE001 - upstream failure removes the coverage attestation
+            complete = False
+            break
+        if not isinstance(page, Mapping):
+            complete = False
+            break
+        raw_items: object = page.get("items")
+        if not isinstance(raw_items, list):
+            complete = False
+            break
+        got_page = True
+        items = cast(list[object], raw_items)
+        if count + len(items) > MAX_EVENTS:
+            complete = False
+            break
+        count += len(items)
+        for item in items:
+            try:
+                event = decode_event(item, calendar)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                complete = False
+                continue
+            if event is None or as_utc(event.end) <= day.start or as_utc(event.start) >= horizon:
+                continue
+            if event.id in events or event.id in conflicted:
+                complete = False
+                events.pop(event.id, None)
+                conflicted.add(event.id)
+                continue
+            events[event.id] = event
+        token = page.get("nextPageToken")
+        if token is None:
+            break
+        if not isinstance(token, str) or not token or token in seen_tokens or len(token) > 4096:
+            complete = False
+            break
+        seen_tokens.add(token)
+        next_token = token
+    else:
+        complete = False
+
+    if not got_page:
+        return SourceObservation(calendar.id, None, None)
+
+    commitments: list[Commitment] = []
+    for event in sorted(events.values(), key=lambda e: (as_utc(e.start), e.id)):
+        try:
+            timing = plan(event)
+        except Exception:  # noqa: BLE001 - planning failure must not conceal calendar coverage loss
+            timing = None
+        if timing is not None:
+            item = timing.commitment
+            now = as_utc(clock())
+            at, until = as_utc(timing.observed_at), as_utc(timing.expires_at)
+            if not at <= now < until or item.prep_at is None:
+                timing = None
+            else:
+                prep = as_utc(item.prep_at)
+                if max_prep_lead is not None and as_utc(event.start) - prep > max_prep_lead:
+                    complete = False
+                observed, expires = min(observed, at), min(expires, until, at + TTL)
+                # Only UTC instants cross the restricted worker handoff, even
+                # when an injected planner returns times in a local zone.
+                commitments.append(replace(
+                    item, start_at=as_utc(item.start_at), end_at=as_utc(item.end_at),
+                    prep_at=prep, leave_at=as_utc(item.leave_at) if item.leave_at is not None else None,
+                ))
+        if timing is None:
+            complete = False
+            commitments.append(Commitment(
+                commitment_id(event), as_utc(event.start), as_utc(event.end),
+            ))
+    return SourceObservation(
+        calendar.id, observed, expires, commitments=tuple(commitments),
+        covered_day=day if complete else None,
+    )

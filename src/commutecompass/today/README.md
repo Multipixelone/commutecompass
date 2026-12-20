@@ -1,10 +1,58 @@
-# Today v1 Python API (synthetic slice)
+# CommuteCompass Today v1
 
-This package does not start a service on import or integrate with the planner,
-Home Assistant or alarm delivery. The wire contract is Commonplace
-`6594aba615f0a2ec491e3647568fdf10e9ac4016`, `contracts/commutecompass/v1`.
-The publisher accepts a trusted schema validator so the same pinned, read-only
-schema can be used in both repositories without copying it into this package.
+The service is opt-in: set `services.commutecompass.today.enable = true` on the
+producer. The socket defaults to `/run/commutecompass/today.sock`; `socketPath`
+may select another dedicated `/run/<directory>/<name>.sock`. The service owns
+the runtime directory (0700) and the socket (0600). An explicit existing
+`readerGroup` enables traversal (0710) and socket access (0660). Grant it only
+to trusted readers, and do not reuse the credential-bearing service group.
+No TCP listener or implicit alarm job is enabled. The separate
+`commutecompass-today` command also accepts `--config`, `--socket-path` and
+`--reader-group`; outside systemd, create the owning private directory first.
+
+Add an attestation to the existing service TOML only when the operator can
+bound every applicable source's preparation lead (elapsed seconds including
+all applicable travel and prep buffers, not just configured prep minutes):
+
+```toml
+[today.max_prep_lead_seconds]
+"synthetic-calendar" = 7200 # illustrative only; no default
+```
+
+Each key must be an enabled calendar ID. Without a bound, that calendar can
+supply commitments but not complete coverage. The collector consumes all pages
+up to its resource limits and queries through waking-day end plus the attested
+lead, so preparation for an event starting after the boundary is not dropped.
+Malformed, duplicate or unverified records remove the completeness claim.
+Verified cancelled and all-day items are excluded, as in the planner. A verified
+empty calendar still needs an attestation. Real commitments have null labels
+and opaque IDs based on source and occurrence, not titles or start times.
+
+Timing uses the shared planner on fresh matching input. The supported path is
+remote preparation where classification is known, or a fresh route from the
+static origin to a configured venue, without weather/realtime buffers. It
+reads clarification rules and checks persisted timing and manual adjustments
+against a private scratch SQLite copy; it never uses `planned_at` or a poll
+heartbeat as proof. Dynamic origin/zone inputs, fallback/approximate routes,
+manual adjustments, conflicting stored timing and failed reads downgrade
+coverage. Without fresh verified past physical timings, ongoing and elapsed
+physical commitments may also yield a partial timeline.
+
+The collector makes calendar and HA reads only in a bounded background process.
+Credential refresh is in memory; no real OAuth state, SQLite state, caches, HA
+helpers, alarms or notifications are written. Planned alarms require a fresh
+exact HA selection, coherent with its exact helper, or a fresh v1 schedule with
+no ambiguous nap/skip. Legacy deadline helpers are not atomic and are omitted.
+Playback comes from the independently fresh checked advisory daemon status
+when it is already enabled; a heartbeat or ring mode alone is not proof.
+Phone remains unknown without independently attributable acknowledgement.
+
+## Synthetic Python API
+
+The service validates against a byte-for-byte copy of Commonplace
+`6594aba615f0a2ec491e3647568fdf10e9ac4016` (`contracts/commutecompass/v1`)
+at runtime. Tests can use `today.schema.document_validator()` or supply their
+own trusted validator. Importing the package starts no service.
 
 ```python
 import json
@@ -73,11 +121,13 @@ with TemporaryDirectory() as run_dir:
   bytes plus metadata only after validating. A failure raises and leaves the
   previous publication untouched. The clock should be fast and thread-safe.
   `read()` applies the root half-open freshness range; branch expiry remains
-  in the bytes for the reader to apply independently. All alarm branches are
-  explicitly unknown in this slice.
+  in the bytes for the reader to apply independently. An equal-timestamp
+  repeat is accepted only when its bytes and metadata are identical. Pass
+  `alarm=AlarmEvidence(...)` to project or publish independent synthetic
+  `PlannedObservation`, `PhoneObservation` and `PlaybackObservation` inputs.
 - Linux only for the socket server (requires `/proc/self/fd`). The parent must
-  already exist, be owned by the serving user and be mode 0700. No startup
-  unlink, TCP or socket group access. The HTTP server closes after one request;
+  already exist, be owned by the serving user and be mode 0700 (0710 with
+  explicit `reader_gid` and matching group). No startup unlink or TCP. The HTTP server closes after one request;
   saturated connections and connections that run past the absolute deadline
   are closed without waiting. `start()`/`close()` are available instead of the
   context manager. Use a new instance to simulate a restart.

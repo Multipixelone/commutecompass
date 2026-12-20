@@ -492,22 +492,23 @@ def unsaved_plan_context(tmp_path: Path) -> Iterator[dict[str, Any]]:
 
 class TestPlanCommand:
     @pytest.mark.parametrize(
-        ("reference", "start", "end"),
+        ("reference", "start", "time_max"),
         [
-            ("2026-05-12T09:00:00-04:00", "2026-05-12T02:00:00-04:00",
-             "2026-05-13T01:59:59.999999-04:00"),
-            ("2026-05-12T01:30:00-04:00", "2026-05-11T02:00:00-04:00",
-             "2026-05-12T01:59:59.999999-04:00"),
-            ("2026-11-01T01:30:00-05:00", "2026-10-31T02:00:00-04:00",
-             "2026-11-01T01:59:59.999999-04:00"),
-            ("2026-11-01T03:00:00-05:00", "2026-11-01T02:00:00-05:00",
-             "2026-11-02T01:59:59.999999-05:00"),
+            pytest.param("2026-05-12T09:00:00-04:00", "2026-05-12T04:00:00-04:00",
+                         "2026-05-13T04:00:00-04:00", id="daytime"),
+            pytest.param("2026-05-12T01:30:00-04:00", "2026-05-11T04:00:00-04:00",
+                         "2026-05-12T04:00:00-04:00", id="overnight"),
+            pytest.param("2026-11-01T01:30:00-05:00", "2026-10-31T04:00:00-04:00",
+                         "2026-11-01T04:00:00-05:00", id="fall-second-fold"),
+            pytest.param("2026-11-01T03:00:00-05:00", "2026-10-31T04:00:00-04:00",
+                         "2026-11-01T04:00:00-05:00", id="fall-before-cutoff"),
         ],
     )
     def test_unsaved_plan_fetches_logical_day(
         self, runner: CliRunner, unsaved_plan_context: dict[str, Any],
-        reference: str, start: str, end: str,
+        reference: str, start: str, time_max: str,
     ) -> None:
+        """Pass Calendar the exclusive next 04:00, not the last inclusive microsecond."""
         ctx = unsaved_plan_context
         ctx["clock"].return_value = datetime.fromisoformat(reference).astimezone(NYC_TZ)
         result = runner.invoke(cli, ["plan", ctx["event"].id])
@@ -517,7 +518,7 @@ class TestPlanCommand:
             calendar.model_dump() for calendar in ctx["cfg"].calendars
         ]
         assert fetched_start.isoformat() == start
-        assert fetched_end.isoformat() == end
+        assert fetched_end.isoformat() == time_max
         assert fetched_start.astimezone(UTC) < fetched_end.astimezone(UTC)
         assert fetched_start.tzinfo == fetched_end.tzinfo == NYC_TZ
 

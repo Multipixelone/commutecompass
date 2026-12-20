@@ -188,27 +188,28 @@ def test_picks_earliest_prep_and_pushes(tomorrow_config: Config) -> None:
 
 
 @pytest.mark.parametrize(
-    ("frozen", "expected_start", "expected_end"),
+    ("frozen", "expected_start", "expected_time_max"),
     [
-        ("2026-03-07T21:00:00-05:00", "2026-03-08T02:00:00-05:00",
-         "2026-03-09T01:59:59.999999-04:00"),
-        ("2026-03-08T21:00:00-04:00", "2026-03-09T02:00:00-04:00",
-         "2026-03-10T01:59:59.999999-04:00"),
-        ("2026-10-31T21:00:00-04:00", "2026-11-01T02:00:00-05:00",
-         "2026-11-02T01:59:59.999999-05:00"),
-        ("2026-11-01T21:00:00-05:00", "2026-11-02T02:00:00-05:00",
-         "2026-11-03T01:59:59.999999-05:00"),
-        # Before the 02:00 boundary, tomorrow is still the current calendar date.
-        ("2026-11-01T01:30:00-04:00", "2026-11-01T02:00:00-05:00",
-         "2026-11-02T01:59:59.999999-05:00"),
-        ("2026-11-01T01:30:00-05:00", "2026-11-01T02:00:00-05:00",
-         "2026-11-02T01:59:59.999999-05:00"),
+        pytest.param("2026-03-07T21:00:00-05:00", "2026-03-08T04:00:00-04:00",
+                     "2026-03-09T04:00:00-04:00", id="spring-eve"),
+        pytest.param("2026-03-08T21:00:00-04:00", "2026-03-09T04:00:00-04:00",
+                     "2026-03-10T04:00:00-04:00", id="spring-evening"),
+        pytest.param("2026-10-31T21:00:00-04:00", "2026-11-01T04:00:00-05:00",
+                     "2026-11-02T04:00:00-05:00", id="fall-eve"),
+        pytest.param("2026-11-01T21:00:00-05:00", "2026-11-02T04:00:00-05:00",
+                     "2026-11-03T04:00:00-05:00", id="fall-evening"),
+        # Before the 04:00 boundary, tomorrow still starts on this calendar date.
+        pytest.param("2026-11-01T01:30:00-04:00", "2026-11-01T04:00:00-05:00",
+                     "2026-11-02T04:00:00-05:00", id="fall-first-fold"),
+        pytest.param("2026-11-01T01:30:00-05:00", "2026-11-01T04:00:00-05:00",
+                     "2026-11-02T04:00:00-05:00", id="fall-second-fold"),
     ],
 )
 def test_fetch_window_is_next_logical_day(
-    tomorrow_config: Config, frozen: str, expected_start: str, expected_end: str,
+    tomorrow_config: Config, frozen: str, expected_start: str, expected_time_max: str,
 ) -> None:
-    """Pin NYC calendar boundaries across DST without mirroring job arithmetic."""
+    """Calendar takes an exclusive next-04:00 timeMax across DST."""
+    tomorrow_config.home_assistant.tomorrow.enabled = False  # Isolate the logical planning fetch.
     clock = datetime.fromisoformat(frozen).astimezone(NYC_TZ)
     with patch("commutecompass.jobs.tomorrow.now_nyc", return_value=clock), patch(
         "commutecompass.jobs.tomorrow.CalendarClient"
@@ -216,9 +217,75 @@ def test_fetch_window_is_next_logical_day(
         mock_cal.return_value.fetch_events.return_value = []
         tomorrow_run(tomorrow_config)
 
-    call_kwargs = mock_cal.return_value.fetch_events.call_args.kwargs
-    assert call_kwargs["start"].isoformat() == expected_start
-    assert call_kwargs["end"].isoformat() == expected_end
+    fetch = mock_cal.return_value.fetch_events
+    fetch.assert_called_once()
+    assert fetch.call_args.kwargs["start"].isoformat() == expected_start
+    assert fetch.call_args.kwargs["end"].isoformat() == expected_time_max
+
+
+@pytest.mark.parametrize("missing", [None, "early", "later"], ids=[
+    "complete", "missing-early-fetch", "missing-later-fetch",
+])
+def test_legacy_shortcut_preserves_early_civil_morning_prep(
+    tomorrow_config: Config, missing: str | None,
+) -> None:
+    """Changing the planning day must not move or clear the Shortcut's target."""
+    clock = datetime(2026, 10, 15, 22, 30, tzinfo=NYC_TZ)
+    early_start = datetime(2026, 10, 16, 3, tzinfo=NYC_TZ)
+    later_start = datetime(2026, 10, 16, 9, tzinfo=NYC_TZ)
+    early_prep = datetime(2026, 10, 16, 2, 12, tzinfo=NYC_TZ)
+    later_prep = datetime(2026, 10, 16, 8, 15, tzinfo=NYC_TZ)
+    early, later = (
+        Event(id=key, calendar_id="test-cal", calendar_name="Test", title=f"Synthetic {key}",
+              start=start, end=start + timedelta(minutes=30), virtual=True)
+        for key, start in (("early", early_start), ("later", later_start))
+    )
+    plans = {early.id: Plan(event=early, prep_at=early_prep),
+             later.id: Plan(event=later, prep_at=later_prep)}
+    fetched: set[str] = set()
+    previous = datetime(2026, 10, 16, 2, 5, tzinfo=NYC_TZ)
+    target = previous
+
+    def fetch_events(*, calendars: object, start: datetime, end: datetime) -> list[Event]:
+        events = [event for event in (early, later) if start < event.end and event.start < end]
+        fetched.update(event.id for event in events)
+        if any(event.id == missing for event in events):
+            raise RuntimeError("synthetic Calendar failure in a required window")
+        return events
+
+    def plan_event(event: Event, **_: object) -> Plan:
+        return plans[event.id]
+
+    def push(base_url: str, token: str, script: str, alarm_at: datetime, **_: object) -> bool:
+        nonlocal target
+        target = alarm_at
+        return True
+
+    # The legacy Shortcut operates independently of the main wake publisher.
+    assert tomorrow_config.home_assistant.tomorrow.enabled and not tomorrow_config.alarm.enabled
+    with (
+        patch("commutecompass.jobs.tomorrow.now_nyc", return_value=clock),
+        patch("commutecompass.jobs.tomorrow.CalendarClient") as calendar,
+        patch("commutecompass.jobs.tomorrow.plan_event", side_effect=plan_event),
+        patch("commutecompass.ha_client.fetch_zones", return_value={}),
+        patch("commutecompass.jobs.tomorrow.push_tomorrow_alarm", side_effect=push) as published,
+    ):
+        calendar.return_value.fetch_events.side_effect = fetch_events
+        result = tomorrow_run(tomorrow_config)
+
+    if missing is None:
+        assert fetched == {early.id, later.id}
+        assert result is not None and result.event.id == early.id and result.prep_at == early_prep
+        published.assert_called_once()
+        assert published.call_args.args == (
+            tomorrow_config.home_assistant.base_url, tomorrow_config.home_assistant_token,
+            tomorrow_config.home_assistant.tomorrow.script, early_prep,
+        )
+        assert target == early_prep
+    else:
+        assert missing in fetched  # The failed window was actually requested.
+        published.assert_not_called()
+        assert target == previous
 
 
 @pytest.mark.parametrize("contract", ["legacy", "v1"])
@@ -501,6 +568,39 @@ def test_partial_plan_failure_skips_prep_push_but_publishes_fallback(tomorrow_co
     notifier.return_value.send.assert_called_once()
 
 
+def test_conflicting_occurrence_across_windows_does_not_publish(tomorrow_config: Config) -> None:
+    from commutecompass.config import AlarmConfig
+
+    tomorrow_config.alarm = AlarmConfig(enabled=True)
+    assert tomorrow_config.home_assistant.tomorrow.enabled
+    now = datetime(2026, 10, 15, 22, 30, tzinfo=NYC_TZ)
+    early_start = datetime(2026, 10, 16, 3, tzinfo=NYC_TZ)
+    late_start = datetime(2026, 10, 16, 9, tzinfo=NYC_TZ)
+    early = Event(
+        id="moved-occurrence", calendar_id="test-cal", calendar_name="Test",
+        title="Synthetic rescheduled appointment", start=early_start,
+        end=early_start + timedelta(minutes=30), virtual=True,
+    )
+    late = early.model_copy(update={"start": late_start, "end": late_start + timedelta(minutes=30)})
+    versions = [Plan(event=event, prep_at=event.start - timedelta(minutes=30))
+                for event in (early, late)]
+
+    def plan_window(config: Config, start: datetime, end: datetime) -> list[Plan]:
+        return [plan for plan in versions if start <= plan.event.start < end]
+
+    with (
+        patch("commutecompass.jobs.tomorrow.now_nyc", return_value=now),
+        patch("commutecompass.alarm.fetch_entity_state", return_value=None),
+        patch("commutecompass.jobs.tomorrow.plan_window", side_effect=plan_window) as fetch,
+        patch("commutecompass.jobs.tomorrow.push_tomorrow_alarm") as shortcut,
+        patch("commutecompass.ha_client.call_service") as alarm,
+    ):
+        assert tomorrow_run(tomorrow_config) is None
+    assert fetch.call_count == 2
+    shortcut.assert_not_called()
+    alarm.assert_not_called()
+
+
 def test_evening_job_publishes_despite_historical_too_imminent(tomorrow_config: Config) -> None:
     from commutecompass.config import AlarmConfig
 
@@ -512,6 +612,7 @@ def test_evening_job_publishes_despite_historical_too_imminent(tomorrow_config: 
     })
     future = Plan(event=event, prep_at=event.start - timedelta(hours=1))
     past_event = event.model_copy(update={
+        "id": "historical-occurrence",
         "start": event.start - timedelta(days=1),
         "end": event.end - timedelta(days=1),
     })

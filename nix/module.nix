@@ -7,6 +7,11 @@ let
   sendWrapper = "${cfg.package}/share/commutecompass/openclaw-send.sh";
 
   stateDirName = lib.removePrefix "/var/lib/" cfg.dataDir;
+  todayDir = dirOf cfg.today.socketPath;
+  todayRunName = lib.removePrefix "/run/" todayDir;
+  todayService = builtins.removeAttrs serviceDefaults.serviceConfig [
+    "ExecStartPre" "StateDirectory" "StateDirectoryMode" "ReadWritePaths" "Environment"
+  ];
 
   # Wrapper for chat-driven skill invocations (skills/commutecompass/scripts/*).
   # The systemd units have EnvironmentFile= injected by the unit; interactive
@@ -289,6 +294,23 @@ in {
       };
     };
 
+    today = {
+      enable = lib.mkEnableOption "the read-only CommuteCompass Today Unix-socket service";
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/commutecompass/today.sock";
+        description = "Today socket in a dedicated /run/<directory> managed by the service.";
+      };
+      readerGroup = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Existing group allowed to connect (socket mode 0660 instead of 0600).
+          Use a dedicated group; this does not grant access to the main service's credentials.
+        '';
+      };
+    };
+
     dataDir = lib.mkOption {
       type = lib.types.path;
       default = "/var/lib/commutecompass";
@@ -333,6 +355,14 @@ in {
       assertion = builtins.match "^/var/lib/[A-Za-z0-9._-]+$" cfg.dataDir != null
         && !(builtins.elem (baseNameOf cfg.dataDir) [ "." ".." ]);
       message = "services.commutecompass.dataDir must be /var/lib/<name> with only letters, digits, '.', '_' or '-' in name (not '.' or '..'; got: ${cfg.dataDir})";
+    }] ++ lib.optionals cfg.today.enable [{
+      assertion = builtins.match "/run/[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.sock" cfg.today.socketPath != null
+        && builtins.stringLength cfg.today.socketPath < 104;
+      message = "services.commutecompass.today.socketPath must be a short /run/<dedicated-directory>/<name>.sock path";
+    } {
+      assertion = cfg.today.readerGroup == null
+        || builtins.match "[A-Za-z_][A-Za-z0-9_-]*" cfg.today.readerGroup != null;
+      message = "services.commutecompass.today.readerGroup must be an existing Unix group name";
     }];
 
     # Expose the CLI system-wide so admins can run `commutecompass morning`,
@@ -384,6 +414,27 @@ in {
     systemd.services."commutecompass-morning"  = mkService      "morning"  "commutecompass morning digest";
     systemd.services."commutecompass-poll"     = mkService      "poll"     "commutecompass poll tick";
     systemd.services."commutecompass-tomorrow" = mkPlainService "tomorrow" "commutecompass tomorrow-alarm push";
+
+    systemd.services."commutecompass-today" = lib.mkIf cfg.today.enable {
+      description = "CommuteCompass Today read-only snapshot service";
+      wantedBy = [ "multi-user.target" ];
+      inherit (serviceDefaults) after wants;
+      serviceConfig = todayService // {
+        Type = "simple";
+        ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/commutecompass-today"
+          "--config" configPath "--socket-path" cfg.today.socketPath
+        ] ++ lib.optionals (cfg.today.readerGroup != null) [ "--reader-group" cfg.today.readerGroup ]);
+        Group = if cfg.today.readerGroup == null then cfg.group else cfg.today.readerGroup;
+        SupplementaryGroups = [ cfg.group ];
+        RuntimeDirectory = todayRunName;
+        RuntimeDirectoryMode = if cfg.today.readerGroup == null then "0700" else "0710";
+        Restart = "on-failure";
+        RestartSec = "5s";
+        TimeoutStopSec = "5s";
+        MemoryMax = "512M";
+        TasksMax = 32;
+      };
+    };
 
     systemd.services."commutecompass-alarm" = lib.mkIf cfg.alarm.enable (
       lib.recursiveUpdate (mkPlainService "alarm daemon" "commutecompass PipeWire alarm daemon") {
