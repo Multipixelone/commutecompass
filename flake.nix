@@ -78,6 +78,12 @@
             inherit pkgs nixpkgs;
             module = self.nixosModules.default;
           };
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          today-installed = pkgs.runCommand "commutecompass-today-installed" { } ''
+            ${pkgs.python3}/bin/python3 -I ${./tests/check_today_installed.py} \
+              ${commutecompass}/bin/commutecompass-today
+            touch "$out"
+          '';
         };
 
         devShells.default = pkgs.mkShell {

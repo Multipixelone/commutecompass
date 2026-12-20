@@ -36,6 +36,10 @@ python3Packages.buildPythonApplication rec {
       $out/share/commutecompass/openclaw-send.sh
     substituteInPlace $out/share/commutecompass/openclaw-send.sh \
       --replace-fail '#!/usr/bin/env bash' '#!${bash}/bin/bash'
+
+    # Expand the output path here, before the Python post-fixup wrapper hook.
+    # A fresh bare Python child does not inherit entry-point site.addsitedir calls.
+    makeWrapperArgs+=(--set COMMUTECOMPASS_TODAY_EXECUTABLE "$out/bin/commutecompass-today")
   '';
 
   pythonImportsCheck = [ "commutecompass" ];

@@ -2,6 +2,7 @@
 
 import argparse
 import grp
+import os
 import pickle
 import signal
 import subprocess
@@ -135,7 +136,14 @@ def _read_worker_result(output: BinaryIO) -> Collection:
 
 def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
     deadline = monotonic() + COLLECT_TIMEOUT
-    command = [sys.executable, "-m", "commutecompass.today.service", "--worker", "--config", args.config]
+    launcher = os.environ.get("COMMUTECOMPASS_TODAY_EXECUTABLE")
+    if launcher is not None:
+        if not Path(launcher).is_absolute():
+            raise ValueError("Today worker launcher must be absolute")
+        command = [launcher]
+    else:
+        command = [sys.executable, "-m", "commutecompass.today.service"]
+    command.extend(("--worker", "--config", args.config))
     with TemporaryFile() as output, subprocess.Popen(
         command, stdout=output, stderr=subprocess.DEVNULL, start_new_session=True,
     ) as worker:
@@ -143,12 +151,17 @@ def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
             while not stopping.is_set():
                 remaining = deadline - monotonic()
                 if remaining <= 0:
+                    print("Today collector timed out", file=sys.stderr)
                     break
                 try:
                     code = worker.wait(timeout=min(0.2, remaining))
                 except subprocess.TimeoutExpired:
                     continue
-                return _read_worker_result(output) if code == 0 else None
+                if code != 0:
+                    if not stopping.is_set():
+                        print("Today collector exited unsuccessfully", file=sys.stderr)
+                    return None
+                return _read_worker_result(output)
         finally:
             if worker.poll() is None:
                 worker.kill()
