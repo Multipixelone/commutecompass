@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import pickle
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,7 @@ from commutecompass.config import (
     PrepConfig,
     SchedulingConfig,
 )
-from commutecompass.models import Event, Plan, ResolvedLocation, Route
+from commutecompass.models import Event, PingEntry, Plan, ResolvedLocation, Route, TransitLeg
 from commutecompass.store import Store
 from commutecompass.today import Commitment, SnapshotStore, WakingDay
 from commutecompass.today import service as today_service
@@ -102,6 +103,40 @@ def test_untrusted_calendar_coverage_cannot_produce_usable_windows(fault: str) -
             assert kept["timing"] == "known"
 
 
+def test_calendar_summary_is_safe_bounded_and_independent_of_timing() -> None:
+    start, end = "2026-12-21T17:00:00Z", "2026-12-21T18:00:00Z"
+    absent = _event_row("missing-summary", start, end)
+    del absent["summary"]
+    rows = [
+        _event_row("unsafe-summary", start, end, summary="Résumé\n\x1b[2J\u202e" + "x" * 10_000),
+        absent,
+        _event_row("blank-summary", start, end, summary=" \t\n "),
+        _event_row("normal-summary", start, end, summary="Synthetic appointment"),
+    ]
+    source = observe_calendar(
+        _CAL, _DAY, _LEAD, fetch_page=lambda *_: {"items": rows},
+        plan=lambda _: None, clock=lambda: _NOW,
+    )
+    snapshots = SnapshotStore(lambda: _NOW, validate_document=document_validator())
+    body = snapshots.publish(today_service.ZONE, (source,)).body
+    timeline = json.loads(body)["timeline"]
+    assert timeline["availability"] == "partial"
+    commitments = timeline["commitments"]
+    assert len(commitments) == len(rows)
+    assert all(item["timing"] == "unknown" for item in commitments)
+    labels = [item["label"] for item in commitments]
+    assert labels.count(None) == 2
+    assert "Synthetic appointment" in labels
+    (safe,) = [label for label in labels if label not in (None, "Synthetic appointment")]
+    assert isinstance(safe, str) and safe.startswith("Résumé")
+    # The contract calls for a short display label, not a specific truncation marker.
+    assert len(safe) <= 256
+    assert not any(unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in safe)
+    for row in rows:
+        assert row["id"].encode() not in body
+    assert b"Synthetic provider description" not in body
+
+
 def _client_for(handler: Callable[[httpx.Request], httpx.Response]) -> Callable[..., httpx.Client]:
     real_client = httpx.Client
 
@@ -145,19 +180,22 @@ def config(tmp_path: Path) -> Config:
 def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
     config: Config, monkeypatch: pytest.MonkeyPatch, timing: str,
 ) -> None:
-    # The second page's appointment starts after 04:00 but its buffered prep
-    # begins inside today's bounds. Neither a one-page read nor start-only
-    # filtering can discover it.
+    # The verified second-page appointment starts after 04:00 but its prep
+    # begins inside today's bounds. Put the orphan-plan case inside the day
+    # so its event is visible even when its prep and leave are unknown.
     if timing == "dynamic-origin":
         config.home_assistant.enabled = True  # No trustworthy location evidence.
-    physical = _event_row("raw-occurrence-id", "2026-12-22T09:10:00Z", "2026-12-22T10:00:00Z",
+    starts_at = "2026-12-22T08:40:00Z" if timing == "conflicting-plan" else "2026-12-22T09:10:00Z"
+    arrive = _at(starts_at)
+    end = arrive + timedelta(minutes=50)
+    physical = _event_row("raw-occurrence-id", starts_at, end.isoformat(),
                           location="Synthetic studio")
     remote = _event_row("raw-remote-id", "2026-12-21T17:10:00Z", "2026-12-21T17:40:00Z",
                         hangoutLink="https://example.invalid/synthetic-conference")
     cancelled = {"id": "synthetic-cancelled", "status": "cancelled"}
     all_day = {"id": "synthetic-all-day", "start": {"date": "2026-12-21"},
                "end": {"date": "2026-12-22"}}
-    depart, arrive = _at("2026-12-22T09:00:00Z"), _at("2026-12-22T09:10:00Z")
+    depart = arrive - timedelta(minutes=10)
     route = Route(
         legs=[], depart_at=depart, arrive_at=arrive, total_duration_seconds=600,
         from_cache=timing == "cached-route", approximate=timing == "approximate-route",
@@ -175,12 +213,15 @@ def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
         event = Event(
             id="raw-occurrence-id", calendar_id=_CAL.id, calendar_name=_CAL.name,
             title="Synthetic provider title", location_raw="Synthetic studio",
-            location_effective="Synthetic studio", start=arrive, end=_at("2026-12-22T10:00:00Z"),
+            location_effective="Synthetic studio", start=arrive, end=end,
         )
-        plan = Plan(event=event, route=route, leave_at=_at("2026-12-22T08:55:00Z"),
-                    prep_at=_at("2026-12-22T08:25:00Z" if timing == "conflicting-plan"
-                                else "2026-12-22T08:35:00Z"))
+        leave = depart - timedelta(minutes=5)
+        plan = Plan(event=event, route=route, leave_at=leave,
+                    prep_at=leave - timedelta(minutes=30 if timing == "conflicting-plan" else 20))
         store.upsert_plan(plan)
+        if timing == "conflicting-plan":
+            assert store.get_pending_ping(event.id, "prep") is None
+            assert store.get_pending_ping(event.id, "leave") is None
         store.record_job_success("poll", _NOW)  # Fresh write/heartbeat is not provenance.
         if timing == "manual-change":
             assert store.record_adjust_key("synthetic-adjustment", event.id)
@@ -219,7 +260,7 @@ def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
     assert tokens == [None, "page-two"]
     assert calls == [("POST", "https://oauth2.googleapis.com/token"),
                      ("GET", calendar_url), ("GET", calendar_url)]
-    if timing in {"manual-change", "dynamic-origin"}:
+    if timing in {"conflicting-plan", "manual-change", "dynamic-origin"}:
         assert route_calls == []
     else:
         assert route_calls == [("Synthetic street address", arrive)]
@@ -230,7 +271,8 @@ def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
     snapshots = SnapshotStore(lambda: _NOW, validate_document=document_validator())
     body = snapshots.publish(today_service.ZONE, handed_off.sources, alarm=handed_off.alarm).body
     timeline = json.loads(body)["timeline"]
-    for private in ("raw-occurrence-id", "raw-remote-id", _CAL.id, _CAL.name, "Synthetic provider",
+    for private in ("raw-occurrence-id", "raw-remote-id", _CAL.id, _CAL.name,
+                    "Synthetic provider description",
                     "Synthetic studio", "Synthetic street address", "synthetic-conference",
                     "synthetic-secret", "synthetic-access", '"lat"', '"lon"'):
         assert private.encode() not in body
@@ -238,10 +280,15 @@ def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
     assert (remote_wire["mode"], remote_wire["prep_at"], remote_wire["leave_at"]) == (
         "remote", "2026-12-21T16:55:00Z", None,
     )
-    assert remote_wire["label"] is None
+    assert remote_wire["label"] == "Synthetic provider title"
     if timing != "verified":
         assert timeline["availability"] == "partial"
         assert timeline["usable_intervals"] == []
+        if timing == "conflicting-plan":
+            _, commute = timeline["commitments"]
+            assert _at(commute["start_at"]) == arrive
+            assert commute["timing"] == "unknown"
+            assert commute["prep_at"] is commute["leave_at"] is None
     else:
         assert timeline["availability"] == "available"
         _, commute = timeline["commitments"]
@@ -251,13 +298,127 @@ def test_collector_to_snapshot_uses_fresh_planner_timing_or_downgrades(
         assert (commute["mode"], commute["prep_at"], commute["leave_at"]) == (
             "in_person", "2026-12-22T08:35:00Z", "2026-12-22T08:55:00Z",
         )
-        assert commute["label"] is None
+        assert commute["label"] == "Synthetic provider title"
         assert timeline["usable_intervals"] == [
             {"start": "2026-12-21T09:00:00Z", "end": "2026-12-21T16:55:00Z",
              "before_id": remote_wire["id"]},
             {"start": "2026-12-21T17:40:00Z", "end": "2026-12-22T08:35:00Z",
              "before_id": commute["id"]},
         ]
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "no-prep-attestation", "old-occurrence", "moved", "destination-changed",
+    "calendar-changed", "retired-reminders", "conflicting-active-reminder",
+])
+def test_collector_uses_only_verified_scheduled_commute_timing(
+    config: Config, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    config.home_assistant.enabled = True
+    config.realtime.enabled = True
+    config.weather.enabled = True
+    # The current appointment is backed by a real planner store write hours
+    # earlier. It proves the scheduled reminders, not current route health.
+    start, end = _at("2026-12-21T22:00:00Z"), _at("2026-12-21T23:00:00Z")
+    write_time = _at("2026-12-21T12:00:00Z")
+    prep, leave = _at("2026-12-21T20:35:00Z"), _at("2026-12-21T21:00:00Z")
+    depart, arrive = _at("2026-12-21T21:21:00Z"), _at("2026-12-21T21:55:00Z")
+    saved_event = Event(
+        id="raw-scheduled-event", calendar_id=_CAL.id, calendar_name=_CAL.name,
+        title="Old synthetic title", start=start, end=end, location_raw="Synthetic studio",
+        location_effective="Synthetic studio", calendar_virtual=False,
+        location_resolved=ResolvedLocation(
+            kind="address", value="Synthetic street address", lat=0, lon=0, source="known_venues",
+        ),
+    )
+    route = Route(
+        legs=[TransitLeg(mode="TRANSIT", depart_at=depart, arrive_at=arrive,
+                         duration_seconds=2040, summary="Synthetic private route detail")],
+        depart_at=depart, arrive_at=arrive, total_duration_seconds=2040,
+    )
+    if case == "old-occurrence":
+        # Same provider ID with evidence belonging to an earlier occurrence.
+        offset = timedelta(days=7)
+        saved_event.start, saved_event.end = start - offset, end - offset
+        prep, leave, depart = prep - offset, leave - offset, depart - offset
+        route.depart_at, route.arrive_at = depart, arrive - offset
+        route.legs[0].depart_at, route.legs[0].arrive_at = depart, arrive - offset
+        write_time -= offset
+    if case == "calendar-changed":
+        saved_event.calendar_id = "different-calendar-with-same-event-id"
+    saved = Plan(
+        event=saved_event, route=route, prep_at=prep, leave_at=leave, depart_at=depart,
+        leave_buffer_minutes=21, weather_buffer_minutes=10, realtime_buffer_minutes=6,
+    )
+    planner_store = Store(config.paths.db_path)
+    assert planner_store.reconcile_morning_plan(saved, write_time, expected=None)
+    prep_ping = planner_store.get_pending_ping(saved_event.id, "prep")
+    leave_ping = planner_store.get_pending_ping(saved_event.id, "leave")
+    assert prep_ping is not None and prep_ping.fire_at == prep
+    assert leave_ping is not None and leave_ping.fire_at == leave
+    if case == "retired-reminders":
+        assert planner_store.cancel_pings(saved_event.id) == 2
+    if case == "conflicting-active-reminder":
+        # The matching prep survives only as history; the active generation differs.
+        planner_store.schedule_ping(PingEntry(
+            id="replaced-prep", event_id=saved_event.id, kind="prep",
+            fire_at=prep + timedelta(minutes=3), message="Synthetic changed reminder",
+        ))
+    if case == "moved":
+        start += timedelta(minutes=15)
+        end += timedelta(minutes=15)
+    location = "Different synthetic studio" if case == "destination-changed" else "Synthetic studio"
+    row = _event_row(
+        saved_event.id, start.isoformat(), end.isoformat(), summary="Current synthetic title",
+        location=location,
+    )
+    calendar_url = f"https://www.googleapis.com/calendar/v3/calendars/{_CAL.id}/events"
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        url = str(request.url.copy_with(query=None))
+        if request.method == "POST" and url == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "synthetic-stored-plan-access"})
+        if request.method == "GET" and url == calendar_url:
+            return httpx.Response(200, json={"items": [row]})
+        pytest.fail(f"unexpected upstream request: {request.method} {url}")
+
+    def no_replanning(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("publishing scheduled timing must not route or recalculate it")
+
+    monkeypatch.setattr(today_service, "_clock", lambda: _NOW)
+    monkeypatch.setattr(httpx, "Client", _client_for(upstream))
+    monkeypatch.setattr("commutecompass.today.planning.plan_route", no_replanning)
+    monkeypatch.setattr("commutecompass.today.planning.routed_plan", no_replanning)
+    leads = {} if case == "no-prep-attestation" else {_CAL.id: _LEAD}
+    collected = today_service.collect(config, leads)
+    snapshots = SnapshotStore(lambda: _NOW, validate_document=document_validator())
+    body = snapshots.publish(today_service.ZONE, collected.sources, alarm=collected.alarm).body
+    timeline = json.loads(body)["timeline"]
+    (item,) = timeline["commitments"]
+    assert item["label"] == "Current synthetic title"
+    for private in (
+        saved_event.id, "Old synthetic title", "Synthetic provider description", location,
+        "Synthetic street address", "Synthetic private route detail",
+        "synthetic-stored-plan-access",
+    ):
+        assert private.encode() not in body
+    if case in {"verified", "no-prep-attestation"}:
+        assert (item["mode"], item["timing"]) == ("in_person", "known")
+        assert (item["prep_at"], item["leave_at"]) == (
+            "2026-12-21T20:35:00Z", "2026-12-21T21:00:00Z",
+        )
+    else:
+        assert item["timing"] == "unknown"
+        assert item["prep_at"] is item["leave_at"] is None
+    if case == "verified":
+        assert timeline["availability"] == "available"
+        assert timeline["usable_intervals"] == [{
+            "start": "2026-12-21T09:00:00Z", "end": "2026-12-21T20:35:00Z",
+            "before_id": item["id"],
+        }]
+    else:
+        assert timeline["availability"] == "partial"
+        assert timeline["usable_intervals"] == []
 
 
 def test_collector_handoff_keeps_ha_observation_time_and_timeline_independent(

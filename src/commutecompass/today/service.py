@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -26,7 +26,7 @@ from .calendar import observe_calendar
 from .evidence import AlarmEvidence
 from .ha import observe_alarm
 from .http import TodayServer
-from .planning import observe_timing
+from .planning import observe_planning, observe_timing
 from .projection import SourceObservation, waking_day
 from .schema import document_validator
 from .snapshot import SnapshotStore
@@ -79,27 +79,42 @@ def collect(config: Config, leads: dict[str, timedelta]) -> Collection:
             venues = VenueRegistry.load(Path(config.paths.venues_file)) if access else None
         except Exception:  # noqa: BLE001 - calendar evidence can survive missing planning configuration
             venues = None
-        for calendar in calendars:
-            if not access:
-                records.append(SourceObservation(calendar.id, None, None))
-                continue
-            url = f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar.id, safe='')}/events"
+        if not access:
+            records.extend(SourceObservation(cal.id, None, None) for cal in calendars)
+        else:
+            with observe_planning(Path(config.paths.db_path), _clock) as planning:
+                for calendar in calendars:
+                    calendar_id = quote(calendar.id, safe="")
+                    url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
 
-            def page(start: datetime, end: datetime, token: str | None, *, url: str = url) -> object:
-                params: dict[str, str] = {
-                    "timeMin": start.isoformat(), "timeMax": end.isoformat(), "singleEvents": "true",
-                    "orderBy": "startTime", "showDeleted": "false", "maxResults": "100",
-                }
-                if token is not None:
-                    params["pageToken"] = token
-                return request_json(client, "GET", url, params=params,
-                                    headers={"Authorization": f"Bearer {access}"})
+                    def page(
+                        start: datetime, end: datetime, token: str | None, *, url: str = url,
+                    ) -> object:
+                        params: dict[str, str] = {
+                            "timeMin": start.isoformat(), "timeMax": end.isoformat(),
+                            "singleEvents": "true", "orderBy": "startTime", "showDeleted": "false",
+                            "maxResults": "100",
+                        }
+                        if token is not None:
+                            params["pageToken"] = token
+                        return request_json(client, "GET", url, params=params,
+                                            headers={"Authorization": f"Bearer {access}"})
 
-            records.append(observe_calendar(
-                calendar, day, leads.get(calendar.id), fetch_page=page,
-                plan=lambda event: observe_timing(event, config, venues, _clock) if venues else None,
-                clock=_clock,
-            ))
+                    records.append(observe_calendar(
+                        calendar, day, leads.get(calendar.id), fetch_page=page, clock=_clock,
+                        plan=lambda event: observe_timing(event, config, venues, _clock,
+                                                          planning=planning)
+                        if venues is not None and planning is not None else None,
+                    ))
+                if planning is not None and not planning.still_current():
+                    # A later calendar fetch may have raced an update to an
+                    # earlier occurrence. Keep calendar facts, not old timings.
+                    records = [replace(
+                        source, covered_day=None, commitments=tuple(
+                            replace(item, mode="unknown", prep_at=None, leave_at=None)
+                            for item in source.commitments
+                        ),
+                    ) for source in records]
     if waking_day(_clock(), ZONE) != day:
         # A new day needs a different query window; don't relabel previous reads.
         return Collection(tuple(SourceObservation(cal.id, None, None) for cal in calendars), alarm)

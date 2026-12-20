@@ -3,7 +3,8 @@
 import sqlite3
 import unicodedata
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from commutecompass.config import Config
 from commutecompass.models import Event, Origin, Plan, ResolvedLocation
 from commutecompass.planner import classify_event, get_effective_mode, remote_plan, routed_plan
 from commutecompass.realtime import RealtimeDelay
+from commutecompass.resolver import _is_placeholder
 from commutecompass.routing import plan_route
 from commutecompass.venues import VenueRegistry
 from commutecompass.weather import WeatherBuffer
@@ -64,24 +66,114 @@ def planning_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
             yield connection
 
 
-def _same_timing(saved: Plan, fresh: Plan) -> bool:
-    def instant(value: datetime | None) -> datetime | None:
-        return as_utc(value) if value is not None else None
+@dataclass(frozen=True, slots=True)
+class PlanningRead:
+    connection: sqlite3.Connection
+    observed_at: datetime
+    still_current: Callable[[], bool]
 
-    before, after = saved.event, fresh.event
+
+@contextmanager
+def observe_planning(path: Path, clock: Callable[[], datetime]) -> Iterator[PlanningRead | None]:
+    """Share one privately copied read across calendars, failing closed on changes."""
+    paths = (path, path.with_name(path.name + "-wal"))
+    with ExitStack() as stack:
+        try:
+            observed = as_utc(clock())
+            stamps = tuple(map(_stamp, paths))
+            connection = stack.enter_context(planning_snapshot(path))
+        except (OSError, ValueError, sqlite3.Error):
+            yield None
+            return
+
+        def still_current() -> bool:
+            try:
+                return stamps == tuple(map(_stamp, paths))
+            except OSError:
+                return False
+
+        yield PlanningRead(connection, observed, still_current)
+
+
+def _classify(
+    event: Event, config: Config, venues: VenueRegistry, connection: sqlite3.Connection,
+) -> Event:
+    def rule(candidate: Event) -> tuple[str | None] | None:
+        match = _lookup(connection, candidate)
+        return (match.destination,) if match is not None else None
+
+    return classify_event(event, config, venues, rule)
+
+
+def _same_occurrence(event: Event, saved: Event) -> bool:
     return (
-        before.id == after.id and before.calendar_id == after.calendar_id
-        and instant(before.start) == instant(after.start) and instant(before.end) == instant(after.end)
-        and before.title == after.title and before.location_raw == after.location_raw
-        and before.recurring_event_id == after.recurring_event_id
-        and before.virtual == after.virtual
-        and before.location_effective == after.location_effective
-        and before.mode_override == after.mode_override
-        and saved.error == fresh.error
-        and instant(saved.leave_at) == instant(fresh.leave_at)
-        and instant(saved.prep_at) == instant(fresh.prep_at)
-        and (saved.route is None or not (saved.route.approximate or saved.route.from_cache))
+        event.id == saved.id and event.calendar_id == saved.calendar_id
+        and as_utc(event.start) == as_utc(saved.start) and as_utc(event.end) == as_utc(saved.end)
+        and event.recurring_event_id == saved.recurring_event_id
+        and event.location_raw == saved.location_raw
+        and event.virtual == saved.calendar_virtual
+        and event.mode_override == saved.mode_override
     )
+
+
+def _matches_policy(
+    event: Event, saved: Plan, config: Config, venues: VenueRegistry, connection: sqlite3.Connection,
+) -> bool:
+    current = _classify(event, config, venues, connection)
+    previous_title = _classify(event.model_copy(update={"title": saved.event.title}),
+                               config, venues, connection)
+    for candidate in (current, previous_title):
+        if (candidate.virtual, candidate.location_effective, candidate.location_overridden) != (
+            saved.event.virtual, saved.event.location_effective, saved.event.location_overridden,
+        ):
+            return False
+    raw = current.location_effective or ""
+    if current.virtual:
+        if saved.event.location_resolved is not None:
+            return False
+        # A loose calendar label can also name a live HA zone. An explicit
+        # remote clarification takes precedence; otherwise this is ambiguous.
+        return not (config.home_assistant.enabled and raw and _lookup(connection, event) is None)
+    resolved = saved.event.location_resolved
+    if resolved is None or not raw or _is_placeholder(raw):
+        return False
+    venue = venues.match(raw)
+    if venue is not None and (venue.kind, venue.value, venue.lat, venue.lon) != (
+        resolved.kind, resolved.value, resolved.lat, resolved.lon,
+    ):
+        return False
+    if venue is None and resolved.source == "known_venues":
+        return False
+    if resolved.source == "ha_zone" and not config.home_assistant.enabled:
+        return False
+    if not _physical_inputs(connection, raw, resolved):
+        return False
+    forced_mode = get_effective_mode(raw, config)
+    if forced_mode is not None:
+        route = saved.route
+        return route is not None and any(leg.mode == forced_mode.upper() for leg in route.legs)
+    return True
+
+
+def _reminders_match(
+    connection: sqlite3.Connection, event_id: str, deadlines: dict[str, datetime], observed: datetime,
+) -> bool:
+    rows = connection.execute(
+        "SELECT kind, fire_at, fired, fired_at FROM pings "
+        "WHERE event_id = ? AND kind IN ('prep', 'leave') AND retired = 0 LIMIT 3", (event_id,),
+    ).fetchall()
+    if len(rows) != len(deadlines):
+        return False
+    for kind, scheduled, fired, fired_at in rows:
+        deadline = deadlines.pop(kind, None)
+        if deadline is None or as_utc(datetime.fromisoformat(scheduled)) != deadline:
+            return False
+        if fired == 1:
+            if fired_at is None or not deadline <= as_utc(datetime.fromisoformat(fired_at)) <= observed:
+                return False
+        elif fired != 0 or fired_at is not None:
+            return False
+    return not deadlines
 
 
 def _physical_inputs(
@@ -108,11 +200,7 @@ def _fresh_plan(
     if config.home_assistant.enabled and event.location_raw:
         return None
 
-    def rule(candidate: Event) -> tuple[str | None] | None:
-        match = _lookup(connection, candidate)
-        return (match.destination,) if match is not None else None
-
-    event = classify_event(event, config, venues, rule)
+    event = _classify(event, config, venues, connection)
     if event.virtual:
         return remote_plan(event, config)
     # No active realtime/weather policy, live HA origin or approximate/cache
@@ -134,45 +222,82 @@ def _fresh_plan(
                        realtime=RealtimeDelay(0, None), clock=clock)
 
 
-def observe_timing(
-    event: Event, config: Config, venues: VenueRegistry, clock: Callable[[], datetime],
-) -> Timing | None:
-    observed = as_utc(clock())
-    db = Path(config.paths.db_path)
-    with planning_snapshot(db) as connection:
-        row = connection.execute("SELECT plan_json FROM plans WHERE event_id = ?", (event.id,)).fetchone()
-        changed = connection.execute(
-            "SELECT 1 FROM adjust_log WHERE event_id = ? AND undone = 0 LIMIT 1", (event.id,),
-        ).fetchone()
-        if changed is not None:
-            return None
-        fresh = _fresh_plan(event, config, venues, connection, clock)
-        if fresh is None or fresh.prep_at is None or fresh.error is not None:
-            return None
-        if row is not None and not _same_timing(Plan.model_validate_json(row[0]), fresh):
-            return None
-        # Re-read current inputs after network planning: don't attest a newer
-        # manual adjustment or clarification with an older data snapshot.
-        with planning_snapshot(db) as latest:
-            if row != latest.execute(
-                "SELECT plan_json FROM plans WHERE event_id = ?", (event.id,),
-            ).fetchone() or latest.execute(
-                "SELECT 1 FROM adjust_log WHERE event_id = ? AND undone = 0 LIMIT 1", (event.id,),
-            ).fetchone() is not None:
-                return None
-            if _lookup(connection, event) != _lookup(latest, event):
-                return None
-            resolved = fresh.event.location_resolved
-            if resolved is not None and not _physical_inputs(
-                latest, fresh.event.location_effective or "", resolved,
-            ):
-                return None
-    prep = as_utc(fresh.prep_at)
-    leave = as_utc(fresh.leave_at) if fresh.leave_at is not None else None
-    start, end = as_utc(event.start), as_utc(event.end)
-    if prep > start or (leave is not None and not prep <= leave <= start):
+def _timing(event: Event, plan: Plan, observed: datetime) -> Timing | None:
+    if plan.error is not None or plan.prep_at is None:
         return None
+    prep = as_utc(plan.prep_at)
+    leave = as_utc(plan.leave_at) if plan.leave_at is not None else None
+    start, end = as_utc(event.start), as_utc(event.end)
+    if not prep <= start < end:
+        return None
+    if plan.event.virtual:
+        if leave is not None or plan.route is not None:
+            return None
+    else:
+        route = plan.route
+        if route is None or route.approximate or route.from_cache or leave is None:
+            return None
+        if not prep <= leave <= start:
+            return None
     return Timing(observed, observed + TTL, Commitment(
         commitment_id(event), start, end,
-        mode="remote" if fresh.event.virtual else "in_person", prep_at=prep, leave_at=leave,
+        mode="remote" if plan.event.virtual else "in_person", prep_at=prep, leave_at=leave,
     ))
+
+
+def _observe_timing(
+    event: Event, config: Config, venues: VenueRegistry, clock: Callable[[], datetime],
+    planning: PlanningRead,
+) -> Timing | None:
+    connection = planning.connection
+    if connection.execute(
+        "SELECT 1 FROM adjust_log WHERE event_id = ? AND undone = 0 LIMIT 1", (event.id,),
+    ).fetchone() is not None:
+        return None
+    row = connection.execute(
+        "SELECT plan_json, event_start FROM plans WHERE event_id = ?", (event.id,),
+    ).fetchone()
+    if row is not None:
+        saved = Plan.model_validate_json(row[0])
+        if (
+            not _same_occurrence(event, saved.event)
+            or as_utc(datetime.fromisoformat(row[1])) != as_utc(event.start)
+        ):
+            return None
+        timing = _timing(event, saved, planning.observed_at)
+        if timing is None or not _matches_policy(event, saved, config, venues, connection):
+            return None
+        prep, leave = timing.commitment.prep_at, timing.commitment.leave_at
+        assert prep is not None
+        deadlines = {"prep": prep}
+        if leave is not None:
+            deadlines["leave"] = leave
+        if not _reminders_match(connection, event.id, deadlines, planning.observed_at):
+            return None
+        # This is a read of the current schedule, not a claim about the age or
+        # live health of the underlying route. Never use plans.planned_at.
+        return timing
+
+    # Do not recompute around an orphaned or retired reminder generation.
+    if connection.execute(
+        "SELECT 1 FROM pings WHERE event_id = ? AND kind IN ('prep', 'leave') LIMIT 1",
+        (event.id,),
+    ).fetchone() is not None:
+        return None
+    fresh = _fresh_plan(event, config, venues, connection, clock)
+    return _timing(event, fresh, planning.observed_at) if fresh is not None else None
+
+
+def observe_timing(
+    event: Event, config: Config, venues: VenueRegistry, clock: Callable[[], datetime], *,
+    planning: PlanningRead | None = None,
+) -> Timing | None:
+    if planning is None:
+        with observe_planning(Path(config.paths.db_path), clock) as observed:
+            if observed is None:
+                return None
+            return observe_timing(event, config, venues, clock, planning=observed)
+    if not planning.still_current():
+        return None
+    timing = _observe_timing(event, config, venues, clock, planning)
+    return timing if planning.still_current() else None

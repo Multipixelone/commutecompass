@@ -25,18 +25,20 @@ up to its resource limits and queries through waking-day end plus the attested
 lead, so preparation for an event starting after the boundary is not dropped.
 Malformed, duplicate or unverified records remove the completeness claim.
 Verified cancelled and all-day items are excluded, as in the planner. A verified
-empty calendar still needs an attestation. Real commitments have null labels
-and opaque IDs based on source and occurrence, not titles or start times.
+empty calendar still needs an attestation. Commitment labels use the current
+calendar title, capped at 80 characters and cleaned up for one-line display.
+Blank or missing titles are omitted. IDs are opaque and stable; calendar
+descriptions and locations are not exported as separate fields.
 
-Timing uses the shared planner on fresh matching input. The supported path is
-remote preparation where classification is known, or a fresh route from the
-static origin to a configured venue, without weather/realtime buffers. It
-reads clarification rules and checks persisted timing and manual adjustments
-against a private scratch SQLite copy; it never uses `planned_at` or a poll
-heartbeat as proof. Dynamic origin/zone inputs, fallback/approximate routes,
-manual adjustments, conflicting stored timing and failed reads downgrade
-coverage. Without fresh verified past physical timings, ongoing and elapsed
-physical commitments may also yield a partial timeline.
+Timing prefers the current commute plan and its matching prep/leave reminders
+(remote needs only prep), including plans that already account for HA origin,
+weather or realtime. One private SQLite snapshot verifies current policy,
+occurrence, reminder generation and manual adjustments without rerouting.
+This observes scheduled deadlines, not current route health or `planned_at`.
+When no plan or reminder history exists, the shared planner can still compute
+remote prep or a fresh route from a static origin to a configured venue with
+supported inputs. A conflicted, missing or retired generation, approximation,
+active adjustment, or failed read can leave timing unknown and coverage partial.
 
 The collector makes calendar and HA reads only in a bounded background process.
 Credential refresh is in memory; no real OAuth state, SQLite state, caches, HA

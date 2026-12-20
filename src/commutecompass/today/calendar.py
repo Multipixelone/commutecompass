@@ -1,6 +1,7 @@
 """Calendar range evidence with explicit pagination and loss accounting."""
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -16,6 +17,20 @@ from .projection import Commitment, SourceObservation, WakingDay
 
 MAX_PAGES = 32
 MAX_EVENTS = 256
+MAX_LABEL_CHARS = 80
+_ANSI_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+
+
+def _display_label(summary: object) -> str | None:
+    if not isinstance(summary, str):
+        return None
+    # Preserve the supplied title; replace nonprinting whitespace with a space
+    # and drop other nonprinting characters for a one-line display label.
+    clean = "".join(
+        char if char.isprintable() else " " if char.isspace() else ""
+        for char in _ANSI_CSI.sub("", summary)
+    ).strip()
+    return clean[:MAX_LABEL_CHARS].rstrip() or None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +78,10 @@ def decode_event(item: object, calendar: CalendarSpec) -> Event | None:
     series = item.get("recurringEventId")
     if series is not None and (not isinstance(series, str) or not series.strip()):
         raise ValueError("invalid recurring series")
+    summary = item.get("summary")
     return Event(
         id=item_id, calendar_id=calendar.id, calendar_name=calendar.name,
-        title=item.get("summary", "(No title)"), start=begin, end=finish,
+        title="(No title)" if summary is None else summary, start=begin, end=finish,
         location_raw=item.get("location"), virtual=_is_virtual_only(item), recurring_event_id=series,
     )
 
@@ -101,7 +117,7 @@ def observe_calendar(
     if ceiling < horizon:
         ceiling += timedelta(seconds=1)
     complete = max_prep_lead is not None
-    events: dict[str, Event] = {}
+    events: dict[str, tuple[Event, str | None]] = {}
     conflicted: set[str] = set()
     next_token: str | None = None
     seen_tokens: set[str] = set()
@@ -139,7 +155,8 @@ def observe_calendar(
                 events.pop(event.id, None)
                 conflicted.add(event.id)
                 continue
-            events[event.id] = event
+            assert isinstance(item, dict)
+            events[event.id] = event, _display_label(item.get("summary"))
         token = page.get("nextPageToken")
         if token is None:
             break
@@ -155,7 +172,7 @@ def observe_calendar(
         return SourceObservation(calendar.id, None, None)
 
     commitments: list[Commitment] = []
-    for event in sorted(events.values(), key=lambda e: (as_utc(e.start), e.id)):
+    for event, label in sorted(events.values(), key=lambda entry: (as_utc(entry[0].start), entry[0].id)):
         try:
             timing = plan(event)
         except Exception:  # noqa: BLE001 - planning failure must not conceal calendar coverage loss
@@ -174,13 +191,13 @@ def observe_calendar(
                 # Only UTC instants cross the restricted worker handoff, even
                 # when an injected planner returns times in a local zone.
                 commitments.append(replace(
-                    item, start_at=as_utc(item.start_at), end_at=as_utc(item.end_at),
+                    item, label=label, start_at=as_utc(item.start_at), end_at=as_utc(item.end_at),
                     prep_at=prep, leave_at=as_utc(item.leave_at) if item.leave_at is not None else None,
                 ))
         if timing is None:
             complete = False
             commitments.append(Commitment(
-                commitment_id(event), as_utc(event.start), as_utc(event.end),
+                commitment_id(event), as_utc(event.start), as_utc(event.end), label=label,
             ))
     return SourceObservation(
         calendar.id, observed, expires, commitments=tuple(commitments),
