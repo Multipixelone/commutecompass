@@ -21,6 +21,7 @@ class CalendarSpec(BaseModel):
     id: str
     name: str
     enabled: bool = True
+    display_title: str | None = None
 
 
 class PrepConfig(BaseModel):
@@ -202,6 +203,12 @@ class Event(BaseModel):
     location_overridden: bool = False
     # Google ``recurringEventId`` of the series this occurrence belongs to.
     recurring_event_id: str | None = None
+    # Calendar-level presentation only; the provider title is used for matching.
+    display_title_override: str | None = None
+
+    @property
+    def display_title(self) -> str:
+        return self.display_title_override or self.title
 
 
 class GtfsProvenance(BaseModel):

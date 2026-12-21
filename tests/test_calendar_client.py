@@ -13,7 +13,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from commutecompass.calendar_client import AuthError, CalendarClient, CalendarFetchError
-from commutecompass.models import CalendarSpec
+from commutecompass.format import format_prep_ping
+from commutecompass.models import CalendarSpec, Plan
 from commutecompass.timeutil import NYC_TZ
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -562,6 +563,45 @@ def test_fetch_events_maps_all_fields(
     assert event.location_raw == "200 Example St, New York, NY 10001"
     assert event.location_resolved is None
     assert event.mode_override is None
+
+
+def test_fetch_events_uses_display_title_only_for_configured_calendar(
+    client_secret_json: str,
+    token_path: Path,
+) -> None:
+    raw_title = "Quarterly Inventory"
+    items = [{
+        "id": "event-1",
+        "summary": raw_title,
+        "start": {"dateTime": "2026-05-08T10:00:00+00:00"},
+        "end": {"dateTime": "2026-05-08T11:00:00+00:00"},
+    }]
+    calendars = [
+        CalendarSpec(id="work-cal", name="Staff Rota", display_title="Work"),
+        CalendarSpec(id="other-cal", name="Other"),
+    ]
+    client = CalendarClient(client_secret_json, token_path)
+
+    # The same summary on both calendars isolates the calendar-level setting.
+    with patch.object(client, "_build_service", return_value=_build_mock_service(items)):
+        events = client.fetch_events(
+            calendars,
+            start=make_aware(datetime(2026, 5, 8)),
+            end=make_aware(datetime(2026, 5, 9)),
+        )
+
+    by_calendar = {event.calendar_id: event for event in events}
+    work_event = by_calendar["work-cal"]
+    work_message = format_prep_ping(Plan(event=work_event))
+    assert work_event.title == raw_title
+    assert "Work" in work_message
+    assert raw_title not in work_message
+
+    other_event = by_calendar["other-cal"]
+    assert other_event.title == raw_title
+    other_message = format_prep_ping(Plan(event=other_event))
+    assert raw_title in other_message
+    assert "Work" not in other_message
 
 
 def test_fetch_events_defaults_title_when_missing(

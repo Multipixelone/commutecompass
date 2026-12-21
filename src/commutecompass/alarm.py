@@ -435,7 +435,7 @@ def _compute_wake(
         source=source,
         plan=selected.plan,
         next_prep_at=nxt[1] if nxt is not None else None,
-        next_event=_sanitize_text(nxt[0].event.title) if nxt is not None else "",
+        next_event=_sanitize_text(nxt[0].event.display_title) if nxt is not None else "",
         deadline_at=to_nyc(deadline) if deadline is not None else None,
         warning=warning,
         manual_deadline_at=bound_manual.deadline_at if bound_manual else None,

@@ -189,6 +189,9 @@ name = "Parties"
 [[calendars]]
 id = "job-calendar@example.com"
 name = "Job"
+# Optional: show the same title for every event on this calendar.
+# Location rules still match the original event title.
+display_title = "Work"
 
 # ── Location Overrides ─────────────────────────────────────────────────────────
 # Map events from specific calendars to a fixed destination, bypassing

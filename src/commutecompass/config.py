@@ -14,6 +14,9 @@ from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+# Keep the config import path public under strict mypy.
+from commutecompass.models import CalendarSpec as CalendarSpec  # noqa: PLC0414
+
 # ─────────── Config models (mirrors models.py for loader use) ───────────
 
 class Origin(BaseModel):
@@ -25,12 +28,6 @@ class Origin(BaseModel):
     lon: float = Field(ge=-180.0, le=180.0)
     subway_station: str = ""
     lirr_station: str = ""
-
-
-class CalendarSpec(BaseModel):
-    id: str
-    name: str
-    enabled: bool = True
 
 
 class PrepConfig(BaseModel):

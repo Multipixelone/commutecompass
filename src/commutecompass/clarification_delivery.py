@@ -38,7 +38,7 @@ def observe_window(
 def format_question(question: clarification.Question) -> str:
     """Identify the occurrence without echoing raw locations or conference URLs."""
     event = question.event
-    title = _sanitize_text(event.title).strip() or "Untitled event"
+    title = _sanitize_text(event.display_title).strip() or "Untitled event"
     calendar = _sanitize_text(event.calendar_name).strip()
     start = to_nyc(event.start)
     when = f"{start:%a %b} {start.day}, {_fmt_time(start)} {start:%Z}"

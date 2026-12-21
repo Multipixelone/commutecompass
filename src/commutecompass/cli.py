@@ -22,7 +22,6 @@ from commutecompass.joblock import (
     lock_path_for,
     planning_lock,
 )
-from commutecompass.models import CalendarSpec
 
 if TYPE_CHECKING:
     from commutecompass.clarify_cli import RefreshStatus
@@ -168,7 +167,7 @@ def clarify_list(ctx: click.Context) -> None:
         raw = _sanitize_text(event.location_raw) or "(no location)"
         click.echo(
             f"{question.code}  {to_nyc(event.start).isoformat()}  "
-            f"{_sanitize_text(event.title)} [{_sanitize_text(event.calendar_name)}]  {raw}"
+            f"{_sanitize_text(event.display_title)} [{_sanitize_text(event.calendar_name)}]  {raw}"
         )
 
 
@@ -236,7 +235,7 @@ def clarify_rules_list(ctx: click.Context) -> None:
         raw = _sanitize_text(event.location_raw) or "(no location)"
         click.echo(
             f"{rule.id}  revision={rule.revision}  {rule.scope}  {destination}  "
-            f"{to_nyc(event.start).isoformat()}  {_sanitize_text(event.title)} "
+            f"{to_nyc(event.start).isoformat()}  {_sanitize_text(event.display_title)} "
             f"[{_sanitize_text(event.calendar_name)}]  {raw}"
         )
 
@@ -459,7 +458,7 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
     suffix = " (dry-run — HA push skipped)" if dry_run else ""
     click.echo(
         f"Tomorrow earliest prep: {chosen.prep_at.isoformat()} "
-        f"event={chosen.event.id} ({chosen.event.title}){suffix}"
+        f"event={chosen.event.id} ({chosen.event.display_title}){suffix}"
     )
 
 
@@ -910,7 +909,7 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
         click.echo(f"No plan found for event {event_id}. Trying to fetch from calendar...")
         day_start, day_end = logical_day_window(now_nyc())
         events = cal_client.fetch_events(
-            [CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled) for cal in cfg.calendars],
+            cfg.calendars,
             day_start,
             day_end,
         )
@@ -1107,7 +1106,10 @@ def status(ctx: click.Context, as_json: bool) -> None:
         leave = plan.leave_at.strftime("%I:%M %p").lstrip("0") if plan.leave_at else "—"
         prep = plan.prep_at.strftime("%I:%M %p").lstrip("0") if plan.prep_at else "—"
         err = f" error={plan.error}" if plan.error else ""
-        click.echo(f"  {marker} {plan.event.id[:12]} {plan.event.title!r} prep={prep} leave={leave}{err}")
+        click.echo(
+            f"  {marker} {plan.event.id[:12]} {plan.event.display_title!r} "
+            f"prep={prep} leave={leave}{err}"
+        )
     click.echo(f"pings today: {len(pings)} ({sum(1 for x in pings if x.fired)} fired)")
     for ping in pings:
         state = "fired" if ping.fired else "pending"
@@ -1820,7 +1822,7 @@ def realtime_cmd(ctx: click.Context) -> None:
         else:
             board_desc = "(no transit leg)"
         description = delay.reason or delay.detail or delay.status.replace("_", " ")
-        click.echo(f"{plan.event.title}: {board_desc} → {delay.status}: {description}")
+        click.echo(f"{plan.event.display_title}: {board_desc} → {delay.status}: {description}")
         if delay.departures:
             times = ", ".join(d.strftime("%I:%M %p").lstrip("0") for d in delay.departures)
             click.echo(f"  Feed departures (not a measured delay): {times}")

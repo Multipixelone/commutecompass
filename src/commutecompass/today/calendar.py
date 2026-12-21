@@ -83,6 +83,7 @@ def decode_event(item: object, calendar: CalendarSpec) -> Event | None:
         id=item_id, calendar_id=calendar.id, calendar_name=calendar.name,
         title="(No title)" if summary is None else summary, start=begin, end=finish,
         location_raw=item.get("location"), virtual=_is_virtual_only(item), recurring_event_id=series,
+        display_title_override=calendar.display_title,
     )
 
 
@@ -156,7 +157,11 @@ def observe_calendar(
                 conflicted.add(event.id)
                 continue
             assert isinstance(item, dict)
-            events[event.id] = event, _display_label(item.get("summary"))
+            # A missing provider summary has no label unless the calendar supplies one.
+            label = None
+            if event.display_title_override or item.get("summary") is not None:
+                label = _display_label(event.display_title)
+            events[event.id] = event, label
         token = page.get("nextPageToken")
         if token is None:
             break

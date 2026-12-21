@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 from commutecompass.models import (
     Alert,
-    CalendarSpec,
     Event,
     Plan,
     ZoneInfo,
@@ -77,8 +76,6 @@ def run(config: Config) -> None:
         token_path=config.paths.oauth_token_path,
         require_complete=True,
     )
-    calendars = [CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled)
-                 for cal in config.calendars]
     events: dict[tuple[str, str], Event] = {}
     lookahead: dict[tuple[str, str], Event] = {}
     auth_failed = False
@@ -86,7 +83,9 @@ def run(config: Config) -> None:
     lookahead_available = False
     fetched_at = now_nyc()
     try:
-        batch = calendar_client.fetch_events(calendars=calendars, start=today_start, end=today_end)
+        batch = calendar_client.fetch_events(
+            calendars=config.calendars, start=today_start, end=today_end,
+        )
         events = calendar_occurrences([
             event for event in batch if event.start.astimezone(UTC) < end_utc
             and start_utc < event.end.astimezone(UTC)
@@ -101,7 +100,7 @@ def run(config: Config) -> None:
     if calendar_available:
         try:
             batch = calendar_client.fetch_events(
-                calendars=calendars, start=today_end, end=lookahead_end,
+                calendars=config.calendars, start=today_end, end=lookahead_end,
             )
             # Compare duplicate observations before dropping ongoing appointments.
             merged = calendar_occurrences([*events.values(), *batch])
@@ -365,7 +364,7 @@ def _operations_notes(
         notes.append(f"{system} alerts unavailable — retried and gave up")
 
     unresolved_titles = [
-        p.event.title for p in plans if p.error == "location_unresolved"
+        p.event.display_title for p in plans if p.error == "location_unresolved"
     ]
     if unresolved_titles:
         names = ", ".join(unresolved_titles[:3])

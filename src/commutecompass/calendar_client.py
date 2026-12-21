@@ -300,6 +300,7 @@ class CalendarClient:
                             calendar_id=cal.id,
                             calendar_name=cal.name,
                             title=item.get("summary", "(No title)"),
+                            display_title_override=cal.display_title,
                             start=self._parse_event_datetime(
                                 start_info["dateTime"], start_info.get("timeZone")
                             ),

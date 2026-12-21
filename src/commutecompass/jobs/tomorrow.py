@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from commutecompass.llm import OpencodeGoClient
 
 from commutecompass.models import (
-    CalendarSpec,
     Event,
     Plan,
     ZoneInfo,
@@ -176,10 +175,7 @@ def plan_window(
     events: list[Event] = []
     try:
         events = calendar_client.fetch_events(
-            calendars=[
-                CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled)
-                for cal in config.calendars
-            ],
+            calendars=config.calendars,
             start=day_start,
             end=day_end,
         )

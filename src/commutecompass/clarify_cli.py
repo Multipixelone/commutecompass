@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from commutecompass import clarification
 from commutecompass.calendar_client import CalendarClient
 from commutecompass.joblock import LockHeld, clarification_lock, planning_lock
-from commutecompass.models import CalendarSpec, Plan
+from commutecompass.models import Plan
 from commutecompass.timeutil import logical_day_bounds_nyc
 
 if TYPE_CHECKING:
@@ -44,10 +44,7 @@ def revalidate(config: Config, event: Event, now: datetime) -> Event:
             client_secret_json=config.google_oauth_client_secret_json,
             token_path=config.paths.oauth_token_path,
         ).fetch_events(
-            calendars=[
-                CalendarSpec(id=cal.id, name=cal.name, enabled=cal.enabled)
-                for cal in config.calendars
-            ],
+            calendars=config.calendars,
             start=day_start,
             end=day_start + timedelta(days=1),
         )

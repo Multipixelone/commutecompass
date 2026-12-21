@@ -287,7 +287,9 @@ def _format_plan_summary(plan: Plan) -> str:
         icon = "📅"
     else:
         icon = "📍"
-    lines.append(f"{icon} *{escape_md(_sanitize_text(event.title))}* \\({escape_md(_sanitize_text(event.calendar_name))}\\)")
+    title = escape_md(_sanitize_text(event.display_title))
+    calendar_name = escape_md(_sanitize_text(event.calendar_name))
+    lines.append(f"{icon} *{title}* \\({calendar_name}\\)")
     if event.virtual and plan.leave_at is None and not plan.error:
         label = "Remote" if event.location_raw or event.calendar_virtual is False else "📹 video call"
         lines.append(f"  {start_str} · {label}")
@@ -480,7 +482,7 @@ def format_prep_ping(plan: Plan) -> str:
         Formatted prep ping string.
     """
     if plan.error:
-        title = _sanitize_text(plan.event.title)
+        title = _sanitize_text(plan.event.display_title)
         return (
             f"⏰ *Start getting ready*\n"
             f"{escape_md(title)}\n"
@@ -491,7 +493,7 @@ def format_prep_ping(plan: Plan) -> str:
     if plan.leave_at:
         leave_str = plan.leave_at.strftime("%I:%M %p").lstrip("0")
 
-    title = escape_md(_sanitize_text(plan.event.title))
+    title = escape_md(_sanitize_text(plan.event.display_title))
     start_str = plan.event.start.strftime("%I:%M %p").lstrip("0")
 
     lines = [
@@ -514,10 +516,10 @@ def format_leave_ping(plan: Plan) -> str:
         Formatted leave ping string.
     """
     if plan.error and plan.error != "too_imminent":
-        title = _sanitize_text(plan.event.title)
+        title = _sanitize_text(plan.event.display_title)
         return f"🚶 *Leave now*\n{escape_md(title)}\n⚠️ {_plan_error_label(plan.error)}"
 
-    title = escape_md(_sanitize_text(plan.event.title))
+    title = escape_md(_sanitize_text(plan.event.display_title))
     start_str = plan.event.start.strftime("%I:%M %p").lstrip("0")
     location = escape_md(_sanitize_text(_destination_label(plan)))
 
@@ -548,7 +550,7 @@ def format_location_update(old_plan: Plan, new_plan: Plan) -> str:
     Returns:
         MarkdownV2-safe Telegram message.
     """
-    title = escape_md(_sanitize_text(new_plan.event.title))
+    title = escape_md(_sanitize_text(new_plan.event.display_title))
     start_str = new_plan.event.start.strftime("%I:%M %p").lstrip("0")
 
     lines = [
@@ -587,7 +589,7 @@ def format_service_update(plan: Plan, alert: Alert, new_route: Route) -> str:
     Returns:
         Formatted service update string.
     """
-    title = escape_md(_sanitize_text(plan.event.title))
+    title = escape_md(_sanitize_text(plan.event.display_title))
     header = escape_md(_sanitize_text(alert.header))
     severity = "🔴" if alert.severity == "SEVERE" else "⚠️"
 
