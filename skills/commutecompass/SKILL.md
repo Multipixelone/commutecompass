@@ -1,6 +1,6 @@
 ---
 name: commutecompass
-description: Plan and adjust NYC commutes from chat, manage wake alarms anchored on a departure time, and inspect or change safe planner settings. Use for replies to location questions (including a code plus “remote” or “at …”), remembered venue rules, commute routes, calendar travel/prep times, NYC transit alerts, wake/nap alarms, requests like "I need to leave at 9" or "wake me so I can leave by X", and planning settings such as prep buffers or quiet hours.
+description: Plan and adjust NYC commutes from chat, manage wake alarms anchored on a departure time, and inspect or change safe planner settings. Use for replies to location questions (including a code plus “remote” or “at …”), remembered venue rules, commute routes, Google Calendar refreshes, calendar travel/prep times, NYC transit alerts, wake/nap alarms, requests like "I need to leave at 9" or "wake me so I can leave by X", and planning settings such as prep buffers or quiet hours.
 version: 0.1.0
 metadata:
   openclaw:
@@ -44,6 +44,7 @@ to stdout; relay that stdout back to the user.
 | "unmute event X"                                                         | `scripts/unmute.sh <selector>`                    |
 | "what alerts are hitting my commute today?"                              | `scripts/mta-alerts.sh`                           |
 | "is my train running late?" / "any real-time delays on my commute?"      | `scripts/realtime.sh`                             |
+| "refresh CommuteCompass" / "I just changed my Google Calendar"           | `scripts/refresh.sh`                              |
 | "send me today's digest again" / "force-run morning"                     | `scripts/morning.sh`                              |
 | "run a poll cycle now" / "check alerts now"                              | `scripts/poll.sh`                                 |
 | "refresh the subway schedule" / "rebuild the GTFS index"                 | `scripts/gtfs-refresh.sh`                         |
@@ -260,6 +261,8 @@ purpose.
 
 ## Notes
 
+- `refresh` reads Google Calendar and updates saved commute plans and reminders for this waking day, including next-day events that need preparation today. It sends no digest. Today reads Google independently on its next refresh.
+  To add or edit an event, use an authorized calendar tool first. After the write succeeds, run `scripts/refresh.sh` to update commute plans. If refresh fails, report it separately; do not repeat the calendar write.
 - `morning` and `poll` mutate state (fire pings, send messages). Confirm with
   the user before running them on demand if the cause for the user's request is
   unclear.
@@ -298,5 +301,5 @@ failure modes without parsing log output:
 | 64   | Usage / bad arguments (Click already uses 2; `config set` uses 64 for non-allowlisted keys or values that cannot be parsed). |
 | 65   | Subject not found (no plan / event / location row).        |
 | 66   | Data could not be resolved (no current location, no route, prep/leave missing). |
-| 75   | Transient failure: job lock held by another process, a morning/poll SQLite operation failed, or an external API/feed is down (e.g. `gtfs-refresh` could fetch neither the supplemented nor the regular subway GTFS); retry next cycle. |
+| 75   | Transient failure: job lock held by another process, a calendar refresh or morning/poll SQLite operation failed, or an external API/feed is down (e.g. `gtfs-refresh` could fetch neither the supplemented nor the regular subway GTFS); retry next cycle. |
 | 78   | Config error (missing env var, malformed TOML, or a `config set` edit that would leave an invalid config; for `gtfs-refresh`, the vendored stop allowlist does not match the feed — needs a reviewed allowlist change, do not retry). |

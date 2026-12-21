@@ -16,6 +16,7 @@ A self-hosted [Python](https://www.python.org/) service that pulls events from G
 
 - [`oauth`](./src/commutecompass/cli.py) — interactive Google Calendar OAuth setup
 - [`init-db`](./src/commutecompass/store.py) — initialize the SQLite schema
+- [`refresh`](./src/commutecompass/jobs/morning.py) — after editing Google Calendar directly or through OpenClaw, run `commutecompass refresh` to reconcile this waking day’s plans and reminders without sending a digest. Includes next-day preparation due today. Today reads Google independently every 30 seconds.
 - [`morning`](./src/commutecompass/jobs/) — run the morning digest job
 - [`poll`](./src/commutecompass/jobs/) — run the per-minute poll loop
 - [`tomorrow`](./src/commutecompass/jobs/) — push tomorrow's earliest prep time to the configured HA script (pull-model alarm)

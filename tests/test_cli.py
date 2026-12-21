@@ -635,6 +635,129 @@ def test_poll_database_failure_exits_transient_without_heartbeat(
     assert store.get_pending_ping("event", "leave") is not None
 
 
+# ─────────── refresh ─────────────────────────────────────────────────────────
+
+
+_REFRESH_NOW = datetime(2026, 11, 4, 9, tzinfo=NYC_TZ)
+
+
+class _FrozenRefreshClock(datetime):
+    """Freeze ``timeutil.now_nyc`` for every caller, whatever name it imports."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+        return _REFRESH_NOW if tz is None else _REFRESH_NOW.astimezone(tz)
+
+
+def _refresh_event(event_id: str, start: datetime) -> Event:
+    # Remote events plan offline (no geocode/routing), with prep only.
+    return Event(id=event_id, calendar_id="primary", calendar_name="Primary",
+                 title=f"Synthetic {event_id}", start=start,
+                 end=start + timedelta(minutes=50), virtual=True)
+
+
+def _refresh_rows(cfg: Config, event_id: str) -> dict[str, list[tuple[Any, ...]]]:
+    import sqlite3
+
+    with sqlite3.connect(cfg.paths.db_path) as conn:
+        return {
+            "plans": conn.execute("SELECT * FROM plans WHERE event_id = ?", (event_id,)).fetchall(),
+            "pings": conn.execute(
+                "SELECT * FROM pings WHERE event_id = ? ORDER BY id", (event_id,),
+            ).fetchall(),
+        }
+
+
+@pytest.mark.parametrize(
+    "failing_fetch", [None, 0, 1], ids=["ok", "current-fails", "lookahead-fails"],
+)
+def test_refresh_replans_like_morning_without_digest_heartbeat_or_alerts(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    failing_fetch: int | None,
+) -> None:
+    """`refresh` reruns morning's calendar planning, but nothing else morning does.
+
+    Catches: refresh omitting the 04:00 prep lookahead or using another window;
+    persisting ordinary next-day events morning leaves to the next run; sending a
+    digest, recording/pinging morning's heartbeat, or fetching MTA alerts;
+    dropping existing reminders; and exiting 0 when a calendar fetch fails.
+    """
+    from commutecompass.calendar_client import CalendarClient
+    from commutecompass.config import CalendarSpec
+    from commutecompass.models import PingEntry
+    from commutecompass.notify import STDOUT_MSG_START
+
+    monkeypatch.setattr("commutecompass.timeutil.datetime", _FrozenRefreshClock)
+    cfg = _fake_config(tmp_path)
+    cfg.calendars = [CalendarSpec(id="primary", name="Primary")]
+    cfg.monitoring.heartbeat_url = "https://example.com/heartbeat"
+    Path(cfg.paths.venues_file).write_text("[]\n")
+    store = Store(cfg.paths.db_path)
+    store.init_schema()
+    prep_lead = timedelta(minutes=cfg.prep.virtual_prep_minutes)
+
+    kept = _refresh_event("kept", _REFRESH_NOW.replace(hour=13))
+    assert kept.start - prep_lead > _REFRESH_NOW
+    store.upsert_plan(Plan(event=kept, prep_at=kept.start - prep_lead))
+    store.schedule_ping(PingEntry(id="kept-prep", event_id="kept", kind="prep",
+                                  fire_at=kept.start - prep_lead, message="Synthetic prep",
+                                  send_attempts=1))
+    kept_before = _refresh_rows(cfg, "kept")
+    added = _refresh_event("added", _REFRESH_NOW.replace(hour=15))
+    # Starts after the next 04:00 edge, but its prep falls before it.
+    early_next = _refresh_event("early-next", datetime(2026, 11, 5, 4, 10, tzinfo=NYC_TZ))
+    ordinary_next = _refresh_event("ordinary-next", datetime(2026, 11, 5, 10, tzinfo=NYC_TZ))
+    calendar = [kept, added, early_next, ordinary_next]
+    windows: list[tuple[datetime, datetime]] = []
+
+    def fetch_events(_self: object, calendars: object = None, start: Any = None,
+                     end: Any = None) -> list[Event]:
+        windows.append((start.astimezone(UTC), end.astimezone(UTC)))
+        if len(windows) - 1 == failing_fetch:
+            raise RuntimeError("synthetic calendar outage")
+        return [e for e in calendar if e.start < end and start < e.end]
+
+    with (
+        mock.patch("commutecompass.config.load_config", return_value=cfg),
+        mock.patch.object(CalendarClient, "fetch_events", autospec=True,
+                          side_effect=fetch_events),
+        mock.patch("commutecompass.mta.fetch_alerts") as alerts,
+        mock.patch("commutecompass.jobs.morning.fetch_alerts") as morning_alerts,
+        mock.patch("commutecompass.monitoring.ping_heartbeat") as heartbeat,
+        mock.patch("httpx.Client.send") as send,
+    ):
+        result = runner.invoke(cli, ["refresh"])
+
+    edge = datetime(2026, 11, 5, 9, tzinfo=UTC)
+    expected_windows = [(datetime(2026, 11, 4, 9, tzinfo=UTC), edge),
+                        (edge, datetime(2026, 11, 6, 9, tzinfo=UTC))]
+    assert windows == expected_windows[:2 if failing_fetch is None else failing_fetch + 1]
+    assert STDOUT_MSG_START not in result.output  # no digest
+    alerts.assert_not_called()
+    morning_alerts.assert_not_called()
+    heartbeat.assert_not_called()
+    send.assert_not_called()
+    assert store.get_job_heartbeat("morning") is None
+    assert store.get_plan("ordinary-next") is None  # owned by the next morning run
+
+    if failing_fetch is not None:
+        assert isinstance(result.exception, SystemExit), result.output
+        assert result.exit_code != 0, result.output
+        assert _refresh_rows(cfg, "kept") == kept_before
+        assert store.get_plan("early-next") is None
+        return
+
+    assert result.exit_code == 0, result.output
+    retained = store.get_pending_ping("kept", "prep")
+    assert retained is not None
+    assert (retained.id, retained.send_attempts) == ("kept-prep", 1)
+    for event in (added, early_next):
+        assert store.get_plan(event.id) is not None, event.id
+        prep = store.get_pending_ping(event.id, "prep")
+        assert prep is not None, event.id
+        assert prep.fire_at.astimezone(UTC) == (event.start - prep_lead).astimezone(UTC)
+
+
 # ─────────── digest-preview ──────────────────────────────────────────────────
 
 

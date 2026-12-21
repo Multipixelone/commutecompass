@@ -400,6 +400,26 @@ def morning(ctx: click.Context) -> None:
         _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg))
 
 
+# ─────────── refresh ──────────────────────────────────────────────────────────
+
+
+@cli.command()
+@click.pass_context
+def refresh(ctx: click.Context) -> None:
+    """Refresh calendar-based plans and reminders without sending notifications."""
+    from commutecompass.jobs.morning import RefreshCalendarError
+    from commutecompass.jobs.morning import run as morning_run
+
+    cfg = _load_config(ctx.obj["config_path"])
+    try:
+        with _planning(cfg, wait=True):
+            _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg, silent=True))
+    except RefreshCalendarError as exc:
+        click.echo(f"refresh: {exc}", err=True)
+        sys.exit(EXIT_TRANSIENT)
+    click.echo("Commute plans and reminders refreshed.")
+
+
 # ─────────── poll ─────────────────────────────────────────────────────────────
 
 

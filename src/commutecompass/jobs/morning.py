@@ -43,12 +43,12 @@ from commutecompass.models import (
 logger = logging.getLogger(__name__)
 
 
-def run(config: Config) -> None:
-    """Run the morning digest job.
+class RefreshCalendarError(RuntimeError):
+    """A silent plan refresh could not obtain a complete calendar snapshot."""
 
-    Args:
-        config: Validated application configuration.
-    """
+
+def run(config: Config, *, silent: bool = False) -> None:
+    """Run morning planning; in silent mode, require both queries and skip delivery."""
     _now = now_nyc()
     today_start, today_end = logical_day_window(_now)
     _, lookahead_end = logical_day_window(today_end)
@@ -114,6 +114,14 @@ def run(config: Config) -> None:
             # The two ranges jointly determine which IDs are safe to reconcile.
             logger.warning("Failed to fetch preparation lookahead: %s", exc)
 
+    complete = calendar_available and lookahead_available
+    if silent and not complete:
+        failed_query = "Preparation lookahead" if calendar_available else "Current-day calendar"
+        hint = " Run `commutecompass oauth` to re-authorize." if auth_failed else ""
+        raise RefreshCalendarError(
+            f"{failed_query} query failed; plans and reminders unchanged.{hint}"
+        )
+
     # Storage is keyed by bare ID. A cross-calendar collision (including a
     # stored row from yet another calendar) cannot safely reconcile that ID.
     calendars_by_id: dict[str, set[str]] = {}
@@ -175,7 +183,6 @@ def run(config: Config) -> None:
     # Use only pre-fetch expectations, never a later observation that could
     # authorize stale calendar data to overwrite a concurrent replacement.
     plans: list[Plan] = []
-    complete = calendar_available and lookahead_available
     candidates = (*events.values(), *lookahead.values())
     for event in candidates:
         expected = expected_plans.get(event.id)
@@ -235,6 +242,8 @@ def run(config: Config) -> None:
                 store.remove_plan_if_current(existing_plan, _now)
 
     # Per-kind scheduling was committed atomically with each accepted plan above.
+    if silent:
+        return
 
     # ── 5. Pull MTA alerts affecting today's routes ──────────────────────────
     all_alerts: list[Alert] = []
