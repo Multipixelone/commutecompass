@@ -6,10 +6,14 @@ import io
 import json
 import pickle
 import unicodedata
-from collections.abc import Callable
+from argparse import Namespace
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from subprocess import TimeoutExpired
+from threading import Event as ThreadEvent
+from typing import Any, BinaryIO, Self
 
 import httpx
 import pytest
@@ -27,10 +31,19 @@ from commutecompass.config import (
 )
 from commutecompass.models import Event, PingEntry, Plan, ResolvedLocation, Route, TransitLeg
 from commutecompass.store import Store
-from commutecompass.today import Commitment, SnapshotStore, WakingDay
+from commutecompass.today import (
+    AlarmEvidence,
+    Commitment,
+    PlannedObservation,
+    SnapshotStore,
+    SourceObservation,
+    WakingDay,
+    weather_fetch,
+)
 from commutecompass.today import service as today_service
 from commutecompass.today.calendar import Timing, commitment_id, observe_calendar
 from commutecompass.today.schema import document_validator
+from commutecompass.today.weather import WeatherPolicy
 
 _at = datetime.fromisoformat
 _NOW = _at("2026-12-21T16:42:00Z")
@@ -506,3 +519,183 @@ def test_worker_result_rejects_non_evidence_objects() -> None:
         today_service._read_worker_result(io.BytesIO(pickle.dumps(Plan)))
     with pytest.raises(TypeError):
         today_service._read_worker_result(io.BytesIO(pickle.dumps({"sources": []})))
+
+
+@pytest.mark.parametrize(("table", "expected", "invalid"), [
+    pytest.param("", None, False, id="absent"),
+    pytest.param("layers_below_f = 42\n", None, False, id="thresholds-do-not-enable"),
+    pytest.param("enabled = true\n", (50, 55), False, id="opt-in-with-defaults"),
+    pytest.param(
+        "enabled = true\nraincoat_probability_pct = 70\nlayers_below_f = 42\n",
+        (70, 42), False, id="opt-in-with-overrides",
+    ),
+    pytest.param('enabled = "true"\n', None, True, id="string-is-not-opt-in"),
+    pytest.param("enabled = true\nlayers_below_f = true\n", None, True, id="boolean-degrees"),
+    pytest.param("enabled = true\nraincoat_probability_pct = 101\n", None, True, id="bad-range"),
+])
+def test_today_weather_is_explicit_opt_in_and_bad_settings_do_not_block_collection(
+    table: str, expected: tuple[int, int] | None, invalid: bool,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[today]\nsleep_goal_minutes = 390\n[today.max_prep_lead_seconds]\n'
+        '"example-calendar-source" = 7200\n'
+        + (f"[today.weather_advice]\n{table}" if table else ""),
+        encoding="utf-8",
+    )
+
+    leads, goal, policy = today_service._read_today_settings(path)
+    assert (leads, goal) == ({_CAL.id: _LEAD}, 390)
+    assert today_service._parse_leads(path) == (leads, goal)
+    if expected is None:
+        assert policy is None
+    else:
+        assert policy is not None
+        assert (policy.raincoat_probability_pct, policy.layers_below_f) == expected
+    assert bool(capsys.readouterr().err) == invalid
+
+
+@pytest.mark.parametrize("outcome", ["opt-out", "success", "nonzero-exit", "timeout"])
+def test_weather_worker_is_opt_in_and_does_not_block_timeline_or_alarm_publication(
+    config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    entered, release, settled = ThreadEvent(), ThreadEvent(), ThreadEvent()
+    worker_commands: list[tuple[str, ...]] = []
+    now = _NOW
+    tick = 0.0
+    exit_code: int | None = None
+    killed = False
+    published_store: SnapshotStore | None = None
+    snapshots: list[dict[str, Any]] = []
+    collections = 0
+    expiry = _at("2026-12-21T16:44:00Z")
+    commitment = Commitment(
+        "synthetic-shift", _at("2026-12-21T23:00:00Z"), _at("2026-12-22T00:00:00Z"),
+        mode="in_person", prep_at=_at("2026-12-21T22:00:00Z"),
+        leave_at=_at("2026-12-21T22:20:00Z"),
+    )
+    evidence = today_service.Collection(
+        (SourceObservation(_CAL.id, _NOW, expiry, covered_day=_DAY, commitments=(commitment,)),),
+        AlarmEvidence(planned=PlannedObservation(
+            _NOW, expiry, "scheduled", "wake", _at("2026-12-22T12:00:00Z"),
+        )),
+    )
+
+    class WeatherChild:
+        """Only the process boundary is fake; service and weather refresh loops are real."""
+
+        def __init__(self, command: list[str], *, stdout: BinaryIO, **_kwargs: object) -> None:
+            worker_commands.append(tuple(command))
+            assert command[-1] == "--weather-worker"
+            self.output = stdout
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def wait(self, *, timeout: float) -> int:
+            nonlocal tick, exit_code
+            entered.set()
+            assert release.wait(2), "calendar publication waited for the weather child"
+            if outcome == "timeout":
+                tick = 60.0  # Elapse the deadline without sleeping or advancing the Today clock.
+                raise TimeoutExpired("synthetic weather worker", timeout)
+            if outcome == "success":
+                self.output.write(b"2026-12-21T16:41:30Z\n" + json.dumps({
+                    "utc_offset_seconds": 0,
+                    "hourly_units": {
+                        "time": "unixtime", "apparent_temperature": "°F",
+                        "precipitation_probability": "%",
+                    },
+                    "hourly": {
+                        "time": [int(_at(f"2026-12-21T{hour}:00:00Z").timestamp())
+                                 for hour in (22, 23)],
+                        "precipitation_probability": [5, 70], "apparent_temperature": [58, 60],
+                    },
+                }).encode("utf-8"))
+            exit_code = 0 if outcome == "success" else 1
+            return exit_code
+
+        def poll(self) -> int | None:
+            return exit_code
+
+        def kill(self) -> None:
+            nonlocal killed
+            killed = True
+
+    class RefreshStop(ThreadEvent):
+        def wait(self, timeout: float | None = None) -> bool:
+            # The worker has handled the child result and made it available, if valid.
+            settled.set()
+            return super().wait(timeout)
+
+    @contextmanager
+    def serve(_path: Path, store: SnapshotStore, *, reader_gid: int | None) -> Iterator[None]:
+        nonlocal published_store
+        published_store = store
+        try:
+            yield
+        finally:
+            # Keep cleanup bounded even if the service didn't finish its first publication.
+            release.set()
+
+    def refresh(_args: Namespace, stopping: ThreadEvent) -> today_service.Collection:
+        nonlocal now, collections
+        collections += 1
+        if collections == 1:
+            if outcome != "opt-out":
+                assert entered.wait(2), "weather child did not start"
+            return evidence
+        # Stop before making assertions on the last iteration. The service
+        # catches refresh errors and would otherwise loop if the test fails.
+        if collections >= 3:
+            stopping.set()
+        assert published_store is not None
+        current = published_store.read()
+        if current is not None:
+            snapshots.append(json.loads(current.body))
+        if collections == 2:
+            # First snapshot must be readable while the weather child is pending.
+            release.set()
+            if outcome != "opt-out":
+                assert settled.wait(2), "weather worker did not settle within the simulated deadline"
+            now = _at("2026-12-21T16:43:00Z")
+        return evidence
+
+    monkeypatch.setattr(today_service, "_clock", lambda: now)
+    monkeypatch.setattr(today_service, "_refresh", refresh)
+    monkeypatch.setattr(today_service, "REFRESH_INTERVAL", 0)
+    monkeypatch.setattr(today_service, "TodayServer", serve)
+    monkeypatch.setattr("commutecompass.today.service.signal.signal", lambda *_: None)
+    monkeypatch.delenv("COMMUTECOMPASS_TODAY_EXECUTABLE", raising=False)
+    monkeypatch.setattr(weather_fetch, "monotonic", lambda: tick)
+    monkeypatch.setattr(weather_fetch, "Event", RefreshStop)
+    monkeypatch.setattr("commutecompass.today.weather_fetch.subprocess.Popen", WeatherChild)
+
+    today_service._run(
+        Namespace(socket_path=tmp_path / "today.sock", reader_group=None), config,
+        sleep_goal_minutes=480, weather_policy=None if outcome == "opt-out" else WeatherPolicy(),
+    )
+
+    assert len(worker_commands) == (0 if outcome == "opt-out" else 1)
+    assert killed == (outcome == "timeout")
+    assert [doc["observed_at"] for doc in snapshots] == [
+        "2026-12-21T16:42:00Z", "2026-12-21T16:43:00Z",
+    ]
+    first, second = snapshots
+    assert "weather_advice" not in first
+    if outcome == "success":
+        weather = second["weather_advice"]
+        assert weather["observed_at"] == "2026-12-21T16:41:30Z"
+        (trip,) = weather["windows"]
+        assert trip["commitment_id"] == "synthetic-shift"
+        assert trip["advice"] == ["raincoat"]
+    else:
+        assert "weather_advice" not in second
+    for document in snapshots:
+        assert document["timeline"]["availability"] == "available"
+        assert document["timeline"]["commitments"][0]["leave_at"] == "2026-12-21T22:20:00Z"
+        assert document["alarm"]["planned"]["wake_at"] == "2026-12-22T12:00:00Z"

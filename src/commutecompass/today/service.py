@@ -1,4 +1,4 @@
-"""Opt-in Today service. Only the collector subprocess has upstream readers."""
+"""Opt-in Today service with separate calendar/alarm and public weather workers."""
 
 import argparse
 import grp
@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tomllib
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,8 @@ from .schema import document_validator
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, validate_sleep_goal_minutes
 from .snapshot import SnapshotStore
 from .upstream import calendar_token, request_json
+from .weather import WeatherPolicy, parse_weather_policy
+from .weather_fetch import WeatherRefresh, write_weather_response
 
 ZONE = "America/New_York"
 COLLECT_TIMEOUT = 25.0
@@ -151,16 +154,18 @@ def _read_worker_result(output: BinaryIO) -> Collection:
     return result
 
 
-def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
-    deadline = monotonic() + COLLECT_TIMEOUT
+def _worker_command(*arguments: str) -> list[str]:
     launcher = os.environ.get("COMMUTECOMPASS_TODAY_EXECUTABLE")
     if launcher is not None:
         if not Path(launcher).is_absolute():
             raise ValueError("Today worker launcher must be absolute")
-        command = [launcher]
-    else:
-        command = [sys.executable, "-m", "commutecompass.today.service"]
-    command.extend(("--worker", "--config", args.config))
+        return [launcher, *arguments]
+    return [sys.executable, "-m", "commutecompass.today.service", *arguments]
+
+
+def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
+    deadline = monotonic() + COLLECT_TIMEOUT
+    command = _worker_command("--worker", "--config", args.config)
     with TemporaryFile() as output, subprocess.Popen(
         command, stdout=output, stderr=subprocess.DEVNULL, start_new_session=True,
     ) as worker:
@@ -186,9 +191,18 @@ def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
 
 
 def _parse_leads(path: Path) -> tuple[dict[str, timedelta], int]:
+    leads, goal, _ = _read_today_settings(path, include_weather=False)
+    return leads, goal
+
+
+def _read_today_settings(
+    path: Path, *, include_weather: bool = True,
+) -> tuple[dict[str, timedelta], int, WeatherPolicy | None]:
     with path.open("rb") as stream:
         raw = tomllib.load(stream).get("today", {})
-    if not isinstance(raw, dict) or set(raw) - {"max_prep_lead_seconds", "sleep_goal_minutes"}:
+    if not isinstance(raw, dict) or set(raw) - {
+        "max_prep_lead_seconds", "sleep_goal_minutes", "weather_advice",
+    }:
         raise ValueError("invalid Today configuration")
     goal = validate_sleep_goal_minutes(raw.get("sleep_goal_minutes", DEFAULT_SLEEP_GOAL_MINUTES))
     settings = raw.get("max_prep_lead_seconds", {})
@@ -199,12 +213,23 @@ def _parse_leads(path: Path) -> tuple[dict[str, timedelta], int]:
         if not calendar or type(seconds) is not int or seconds < 0:
             raise ValueError("invalid Today prep-lead attestation")
         result[calendar] = timedelta(seconds=seconds)
-    return result, goal
+    policy = None
+    if include_weather:
+        try:
+            policy = parse_weather_policy(raw.get("weather_advice"))
+        except ValueError:
+            print("Today weather advice disabled: invalid settings", file=sys.stderr)
+    return result, goal, policy
 
 
-def _run(args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int) -> None:
-    validate = document_validator()
-    store = SnapshotStore(_clock, validate_document=validate, sleep_goal_minutes=sleep_goal_minutes)
+def _run(
+    args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int,
+    weather_policy: WeatherPolicy | None = None,
+) -> None:
+    store = SnapshotStore(
+        _clock, validate_document=document_validator(), sleep_goal_minutes=sleep_goal_minutes,
+        weather_policy=weather_policy,
+    )
     stopping = Event()
 
     def stop(signum: int, _frame: object) -> None:
@@ -214,7 +239,18 @@ def _run(args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int) -
     signal.signal(signal.SIGTERM, stop)
     reader_gid = grp.getgrnam(args.reader_group).gr_gid if args.reader_group else None
     missing = tuple(SourceObservation(cal.id, None, None) for cal in config.calendars if cal.enabled)
-    with TodayServer(Path(args.socket_path), store, reader_gid=reader_gid):
+    weather = None
+    with ExitStack() as resources:
+        resources.enter_context(TodayServer(Path(args.socket_path), store, reader_gid=reader_gid))
+        if weather_policy is not None and not stopping.is_set():
+            try:
+                weather = WeatherRefresh(_worker_command("--weather-worker"))
+                weather.start()
+            except Exception:  # noqa: BLE001 - independent optional worker startup
+                print("Today weather refresh unavailable", file=sys.stderr)
+                weather = None
+            else:
+                resources.callback(weather.close)
         while not stopping.is_set():
             try:
                 result = _refresh(args, stopping)
@@ -223,7 +259,8 @@ def _run(args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int) -
                 if result is None:
                     # Reports coverage lost; never gives a fresh timestamp to prior evidence.
                     result = Collection(missing, AlarmEvidence())
-                store.publish(ZONE, result.sources, alarm=result.alarm)
+                forecast = weather.current() if weather is not None else None
+                store.publish(ZONE, result.sources, alarm=result.alarm, weather_forecast=forecast)
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
             stopping.wait(REFRESH_INTERVAL)
@@ -234,11 +271,20 @@ def main() -> int:
     parser.add_argument("--config", default="/etc/commutecompass/config.toml")
     parser.add_argument("--socket-path", default="/run/commutecompass/today.sock")
     parser.add_argument("--reader-group")
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    workers.add_argument("--weather-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
+        if args.weather_worker:
+            write_weather_response(sys.stdout.buffer)
+            return 0
         path = Path(args.config)
-        leads, sleep_goal_minutes = _parse_leads(path)
+        if args.worker:
+            leads, sleep_goal_minutes = _parse_leads(path)
+            weather_policy = None
+        else:
+            leads, sleep_goal_minutes, weather_policy = _read_today_settings(path)
         config = load_config(path)
         ids = [cal.id for cal in config.calendars if cal.enabled]
         if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
@@ -249,7 +295,7 @@ def main() -> int:
                 raise ValueError("Today collector result exceeds limit")
             sys.stdout.buffer.write(payload)
         else:
-            _run(args, config, sleep_goal_minutes=sleep_goal_minutes)
+            _run(args, config, sleep_goal_minutes=sleep_goal_minutes, weather_policy=weather_policy)
     except Exception:  # noqa: BLE001 - never log provider payloads, config values or secret paths
         print("Today service unavailable", file=sys.stderr)
         return 1

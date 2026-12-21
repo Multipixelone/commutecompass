@@ -10,6 +10,23 @@ No TCP listener or implicit alarm job is enabled. The separate
 `commutecompass-today` command also accepts `--config`, `--socket-path` and
 `--reader-group`; outside systemd, create the owning private directory first.
 
+### Optional NYC weather advice
+
+To suggest a raincoat or extra layer for scheduled trips, add this table to the service TOML. Omit it to leave advice off.
+
+```toml
+[today.weather_advice]
+enabled = true
+raincoat_probability_pct = 50
+layers_below_f = 55
+```
+
+The thresholds shown are defaults. A precipitation chance of **at least** 50% triggers the raincoat rule. A rounded apparent temperature **below** 55°F triggers layers. Both can apply. These rules are independent of the planner's `[weather]` departure buffer and never change alarms.
+
+Enabling advice requests a city forecast from [Open-Meteo](https://open-meteo.com/) roughly every 15 minutes using a fixed public NYC point, not your address or calendar. `weather_advice` in Today v1 describes up to eight known in-person trips from scheduled departure to event start. It is not route-specific and makes no assumption about the trip home. Missing hours, expired observations or unknown travel times mean no advice for that window, not a promise of dry weather. The forecast can be reused for at most 30 minutes; the schedule must still be current.
+
+### Calendar coverage
+
 Add an attestation to the existing service TOML only when the operator can
 bound every applicable source's preparation lead (elapsed seconds including
 all applicable travel and prep buffers, not just configured prep minutes):

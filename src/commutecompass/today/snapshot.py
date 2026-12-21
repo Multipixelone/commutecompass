@@ -1,6 +1,7 @@
 """Atomic publication of immutable Today v1 snapshots."""
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -9,8 +10,16 @@ from threading import Lock
 from .evidence import AlarmEvidence, as_utc
 from .projection import SourceObservation, project_today
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES
+from .weather import Forecast, WeatherPolicy, weather_document
 
 MAX_BODY_BYTES = 65_536
+_logger = logging.getLogger(__name__)
+
+
+def _body(document: dict[str, object]) -> bytes:
+    return json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(
+        "utf-8",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,10 +41,12 @@ class SnapshotStore:
     def __init__(
         self, clock: Callable[[], datetime], *, validate_document: Callable[[dict[str, object]], None],
         sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
+        weather_policy: WeatherPolicy | None = None,
     ) -> None:
         self._clock = clock
         self._validate_document = validate_document
         self._sleep_goal_minutes = sleep_goal_minutes
+        self._weather_policy = weather_policy
         self._lock = Lock()
         self._current: PublishedSnapshot | None = None
 
@@ -47,26 +58,34 @@ class SnapshotStore:
 
     def publish(
         self, timezone: str, sources: Sequence[SourceObservation], *,
-        alarm: AlarmEvidence | None = None,
+        alarm: AlarmEvidence | None = None, weather_forecast: Forecast | None = None,
     ) -> PublishedSnapshot:
-        """Project, validate and atomically install; failure leaves previous bytes alone."""
+        """Project, validate and atomically install; weather cannot block the base."""
         observed_at = self._now()
         document = project_today(
             observed_at, timezone, sources, alarm=alarm, sleep_goal_minutes=self._sleep_goal_minutes,
         )
         raw_expiry = document["expires_at"]
         assert isinstance(raw_expiry, str)
-        snapshot = PublishedSnapshot(
-            body=json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-            .encode("utf-8"),
-            observed_at=observed_at,
-            expires_at=datetime.fromisoformat(raw_expiry),
-        )
-        if len(snapshot.body) > MAX_BODY_BYTES:
+        body = _body(document)
+        if len(body) > MAX_BODY_BYTES:
             raise ValueError("Today snapshot exceeds the body limit")
         # Validate the actual serialization, isolated from subsequent mutations
         # even if the validator takes ownership of its input object.
-        self._validate_document(json.loads(snapshot.body))
+        self._validate_document(json.loads(body))
+        if self._weather_policy is not None and weather_forecast is not None:
+            try:
+                weather = weather_document(
+                    observed_at, document["timeline"], self._weather_policy, weather_forecast,
+                )
+                if weather is not None:
+                    enriched = _body({**document, "weather_advice": weather})
+                    if len(enriched) <= MAX_BODY_BYTES:
+                        self._validate_document(json.loads(enriched))
+                        body = enriched
+            except Exception:  # noqa: BLE001 - any optional weather error preserves the base
+                _logger.warning("Today weather advice omitted from snapshot")
+        snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry))
         with self._lock:
             if not snapshot.observed_at <= self._now() < snapshot.expires_at:
                 raise ValueError("Today snapshot not current at publication")
