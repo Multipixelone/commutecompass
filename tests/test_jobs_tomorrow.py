@@ -23,7 +23,7 @@ from commutecompass.config import (
 )
 from commutecompass.jobs.tomorrow import run as tomorrow_run
 from commutecompass.models import Event, Plan, Route, TransitLeg
-from commutecompass.timeutil import NYC_TZ, now_nyc
+from commutecompass.timeutil import NYC_TZ, logical_day_window, now_nyc
 
 
 @pytest.fixture
@@ -81,11 +81,9 @@ def tomorrow_config(tmp_path: Path) -> Config:
 
 
 def _tomorrow_events() -> list[Event]:
-    now = now_nyc()
-    # Anchor to a fixed wall-clock time tomorrow to avoid DST flake.
-    base = (now + timedelta(days=1)).astimezone(NYC_TZ).replace(
-        hour=10, minute=0, second=0, microsecond=0
-    )
+    # Before 04:00, the next planning day starts on the same civil date.
+    _, next_start = logical_day_window(now_nyc())
+    base = next_start.replace(hour=10)
     return [
         Event(
             id="evt-late",
