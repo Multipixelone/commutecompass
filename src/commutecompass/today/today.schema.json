@@ -67,6 +67,16 @@
       "properties": {
         "availability": { "enum": ["available", "partial", "unavailable"] },
         "commitments": { "type": "array", "items": { "$ref": "#/$defs/commitment" } },
+        "trailing_interval": {
+          "type": "object",
+          "required": ["start", "end", "boundary"],
+          "properties": {
+            "start": { "$ref": "#/$defs/timestamp" },
+            "end": { "$ref": "#/$defs/timestamp" },
+            "boundary": { "enum": ["sleep", "day_end"] },
+            "before_id": false
+          }
+        },
         "usable_intervals": { "type": "array", "items": { "$ref": "#/$defs/usableInterval" } }
       },
       "allOf": [
@@ -85,7 +95,7 @@
               "commitments": { "items": { "properties": { "timing": { "const": "known" } } } }
             }
           },
-          "else": { "properties": { "usable_intervals": { "maxItems": 0 } } }
+          "else": { "properties": { "usable_intervals": { "maxItems": 0 }, "trailing_interval": false } }
         }
       ]
     },

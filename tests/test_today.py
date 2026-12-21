@@ -162,6 +162,58 @@ def test_overlap_keeps_remote_prep_and_furthest_protected_end(project: _Project)
     ]
 
 
+def _trailing(start: str, end: str, boundary: str) -> dict[str, str]:
+    return {"start": start, "end": end, "boundary": boundary}
+
+
+# Catches: no trailing window at all, a window clipped to the read clock, a
+# window starting at the last-*starting* (not latest-ending) commitment, or a
+# producer that rewrites the existing pre-event intervals to add one.
+def test_trailing_interval_follows_every_commitment_to_day_end(project: _Project) -> None:
+    empty = project(replace(_SOURCE, commitments=()))["timeline"]
+    assert empty["usable_intervals"] == []
+    assert empty["trailing_interval"] == _trailing(
+        "2026-12-21T09:00:00Z", "2026-12-22T09:00:00Z", "day_end",
+    )
+
+    # The early, long commitment ends after the later-starting shift.
+    long_early = Commitment(
+        "fixture-long", _at("2026-12-21T20:00:00Z"), _at("2026-12-22T05:00:00Z"),
+        mode="remote", prep_at=_at("2026-12-21T19:50:00Z"),
+    )
+    timeline = project(replace(_SOURCE, commitments=(_SHIFT, long_early)))["timeline"]
+    assert timeline["usable_intervals"] == [
+        _window("2026-12-21T09:00:00Z", "2026-12-21T19:50:00Z", "fixture-long"),
+    ]
+    assert timeline["trailing_interval"] == _trailing(
+        "2026-12-22T05:00:00Z", "2026-12-22T09:00:00Z", "day_end",
+    )
+    # Additive only: the pre-event answer is unchanged by the extension.
+    shift_only = project(_SOURCE)["timeline"]
+    assert shift_only["usable_intervals"] == [
+        _window("2026-12-21T09:00:00Z", "2026-12-21T21:30:00Z", "fixture-c01"),
+    ]
+    assert shift_only["trailing_interval"] == _trailing(
+        "2026-12-22T04:00:00Z", "2026-12-22T09:00:00Z", "day_end",
+    )
+
+
+# Catches: trailing time on unverified coverage, or a zero/negative window when
+# a commitment runs to (or past) the end of the waking day.
+def test_trailing_interval_requires_available_coverage_and_positive_length(
+    project: _Project,
+) -> None:
+    missing = SourceObservation("second-calendar", None, None)
+    assert "trailing_interval" not in project(_SOURCE, missing)["timeline"]
+    assert "trailing_interval" not in project(replace(_SOURCE, covered_day=None))["timeline"]
+    assert "trailing_interval" not in project()["timeline"]
+    for end in (_DAY.end, _at("2026-12-22T10:00:00Z")):
+        late = replace(_SHIFT, end_at=end)
+        timeline = project(replace(_SOURCE, commitments=(late,)))["timeline"]
+        assert timeline["availability"] == "available"
+        assert "trailing_interval" not in timeline
+
+
 @pytest.mark.parametrize("missing", [None, "leave", "prep"], ids=["known", "no-leave", "no-prep"])
 def test_next_day_commitment_is_included_with_evidence_of_earlier_protection(
     project: _Project, missing: str | None,

@@ -101,11 +101,16 @@ not the raw deadline or proof of playback. `alarm.day_anchor` identifies a
 scheduled wake from fresh daemon evidence, not a person's actual wake time.
 Neither field moves the 04:00 planning boundary.
 
+On a fully covered day, `timeline.trailing_interval` starts after the latest
+commitment ends (at day start on an empty day). It stops at the ideal sleep
+time if earlier than 04:00, otherwise at the waking-day boundary. No interval
+is published if it would be empty or negative. This is calendar availability,
+not confirmation that someone has arrived home.
+
 ## Synthetic Python API
 
 The service validates against a byte-for-byte copy of Commonplace
-`6594aba615f0a2ec491e3647568fdf10e9ac4016` (`contracts/commutecompass/v1`)
-at runtime. Tests can use `today.schema.document_validator()` or supply their
+`contracts/commutecompass/v1/today.schema.json`, pinned by SHA-256 in `schema.py`. Tests can use `today.schema.document_validator()` or supply their
 own trusted validator. Importing the package starts no service.
 
 ```python

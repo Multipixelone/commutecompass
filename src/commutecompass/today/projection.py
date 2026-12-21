@@ -180,7 +180,7 @@ def _commitment_document(item: Commitment) -> dict[str, object]:
 
 def _timeline(
     day: WakingDay, now: datetime, sources: Sequence[SourceObservation],
-) -> tuple[dict[str, object], list[tuple[datetime, Commitment]]]:
+) -> tuple[dict[str, object], list[tuple[datetime, Commitment]], datetime | None]:
     configured: set[str] = set()
     evidence: list[_Evidence] = []
     commitments: dict[str, Commitment] = {}
@@ -214,13 +214,15 @@ def _timeline(
         and all(item.prep_at is not None for item in ordered)
     )
     availability = "available" if complete else "partial" if evidence else "unavailable"
+    # Published commitments already exclude those ending at or before day.start.
+    trailing_start = max((item.end_at for item in ordered), default=day.start) if complete else None
     return {
         "availability": availability,
         "observed_at": _timestamp(min((item.observed_at for item in evidence), default=None)),
         "expires_at": _timestamp(min((item.expires_at for item in evidence), default=None)),
         "commitments": [_commitment_document(item) for item in ordered],
         "usable_intervals": _intervals(day, ordered) if complete else [],
-    }, sleep_spans
+    }, sleep_spans, trailing_start
 
 
 def project_today(
@@ -236,7 +238,7 @@ def project_today(
     goal_minutes = validate_sleep_goal_minutes(sleep_goal_minutes)
     now = as_utc(now)
     day = waking_day(now, timezone)
-    timeline, sleep_spans = _timeline(day, now, sources)
+    timeline, sleep_spans, trailing_start = _timeline(day, now, sources)
     alarm_evidence = alarm or AlarmEvidence()
     alarm_state = alarm_document(now, alarm_evidence)
     anchor = alarm_evidence.day_anchor
@@ -256,6 +258,7 @@ def project_today(
         "timeline": timeline,
         "alarm": alarm_state,
     }
+    opportunity = None
     if timeline["availability"] in ("available", "partial"):
         opportunity = sleep_opportunity(
             now, day.end, alarm_state["planned"], sleep_spans,
@@ -263,4 +266,17 @@ def project_today(
         )
         if opportunity is not None:
             document["sleep_opportunity"] = opportunity
+    if trailing_start is not None:
+        end = day.end
+        boundary: Literal["sleep", "day_end"] = "day_end"
+        if opportunity is not None:
+            ideal_at = opportunity["ideal_at"]
+            assert isinstance(ideal_at, str)
+            ideal = datetime.fromisoformat(ideal_at)
+            if ideal < end:
+                end, boundary = ideal, "sleep"
+        if trailing_start < end:
+            timeline["trailing_interval"] = {
+                "start": _timestamp(trailing_start), "end": _timestamp(end), "boundary": boundary,
+            }
     return document

@@ -371,3 +371,69 @@ def test_today_config_rejects_invalid_sleep_goals(tmp_path: Path, invalid_goal: 
 
     with pytest.raises(ValueError, match="sleep_goal_minutes"):
         today_service._parse_leads(config)
+
+
+# Catches: a trailing window that ignores the published ideal sleep time, runs
+# to a wake/final alarm instead, breaks the day-end tie toward "sleep", is
+# clipped to the read clock, or survives when the last commitment ends after
+# the ideal sleep time.
+@pytest.mark.parametrize(("wake", "goal", "commitments", "expected"), [
+    pytest.param(_WAKE, 480, (), {
+        "start": "2027-01-12T09:00:00Z", "end": "2027-01-13T00:00:00Z", "boundary": "sleep",
+    }, id="ideal-before-day-end"),
+    pytest.param(_at("2027-01-13T03:00:00Z"), 360, (), {
+        "start": "2027-01-12T09:00:00Z", "end": "2027-01-12T21:00:00Z", "boundary": "sleep",
+    }, id="already-elapsed-is-still-published"),
+    pytest.param(_at("2027-01-13T17:00:00Z"), 480, (), {
+        "start": "2027-01-12T09:00:00Z", "end": "2027-01-13T09:00:00Z", "boundary": "day_end",
+    }, id="ideal-ties-day-end"),
+    pytest.param(_at("2027-01-13T18:00:00Z"), 480, (), {
+        "start": "2027-01-12T09:00:00Z", "end": "2027-01-13T09:00:00Z", "boundary": "day_end",
+    }, id="ideal-after-day-end"),
+    pytest.param(_WAKE, 480, (replace(
+        _LATE_CALL, start_at=_at("2027-01-12T23:00:00Z"), end_at=_at("2027-01-12T23:30:00Z"),
+        prep_at=_at("2027-01-12T22:50:00Z"),
+    ),), {
+        "start": "2027-01-12T23:30:00Z", "end": "2027-01-13T00:00:00Z", "boundary": "sleep",
+    }, id="after-last-commitment"),
+    pytest.param(_WAKE, 480, (_LATE_CALL,), None, id="commitment-ends-after-ideal"),
+])
+def test_trailing_interval_ends_at_ideal_sleep_or_day_end(
+    wake: datetime, goal: int, commitments: tuple[Commitment, ...],
+    expected: dict[str, str] | None,
+) -> None:
+    plan = replace(_PLAN, wake_at=wake, final_alarm_at=None)
+    source = replace(_SOURCE, commitments=commitments)
+    today = project_today(
+        _NOW, _ZONE, (source,), alarm=AlarmEvidence(planned=plan), sleep_goal_minutes=goal,
+    )
+    document_validator()(today)
+    opportunity = today["sleep_opportunity"]
+    timeline = today["timeline"]
+    assert isinstance(opportunity, dict)
+    assert isinstance(timeline, dict)
+    if expected is None:
+        assert "trailing_interval" not in timeline
+    else:
+        assert timeline["trailing_interval"] == expected
+        if expected["boundary"] == "sleep":
+            assert opportunity["ideal_at"] == expected["end"]
+
+
+def test_trailing_interval_without_sleep_opportunity_uses_day_end() -> None:
+    # A nap is not a sleep opportunity, so it cannot supply a trailing boundary.
+    nap = AlarmEvidence(planned=replace(_PLAN, kind="nap", final_alarm_at=None))
+    today = project_today(_NOW, _ZONE, (_SOURCE,), alarm=nap)
+    assert "sleep_opportunity" not in today
+    timeline = today["timeline"]
+    assert isinstance(timeline, dict)
+    assert timeline["trailing_interval"] == {
+        "start": "2027-01-12T09:00:00Z", "end": "2027-01-13T09:00:00Z", "boundary": "day_end",
+    }
+    partial = project_today(
+        _NOW, _ZONE, (replace(_SOURCE, covered_day=None),), alarm=AlarmEvidence(planned=_PLAN),
+    )
+    assert "sleep_opportunity" in partial
+    partial_timeline = partial["timeline"]
+    assert isinstance(partial_timeline, dict)
+    assert "trailing_interval" not in partial_timeline

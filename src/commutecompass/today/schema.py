@@ -7,8 +7,7 @@ from importlib.resources import files
 
 from jsonschema import Draft202012Validator
 
-CONTRACT_REVISION = "6594aba615f0a2ec491e3647568fdf10e9ac4016"
-SCHEMA_SHA256 = "5e005a2b1cc7e36b19c9cf9953edfd6b519f341055e1eafec230cf4681d7f4b5"
+SCHEMA_SHA256 = "5a5f769eca100c1292f37a4751cd43b835d8a213a0a9bd11c3e19748a83c72b6"
 
 
 def document_validator() -> Callable[[dict[str, object]], None]:
