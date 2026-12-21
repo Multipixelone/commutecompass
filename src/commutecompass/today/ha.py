@@ -8,7 +8,14 @@ from commutecompass.alarm_contract import parse_schedule, parse_utc
 from commutecompass.alarm_daemon import _helper_time
 from commutecompass.config import AlarmConfig
 
-from .evidence import TTL, AlarmEvidence, PlannedObservation, PlaybackObservation, as_utc
+from .evidence import (
+    TTL,
+    AlarmEvidence,
+    PlannedObservation,
+    PlaybackObservation,
+    WakeTargetObservation,
+    as_utc,
+)
 
 _ID = re.compile(r"[0-9a-f]{32}")
 
@@ -24,13 +31,16 @@ def _state(states: dict[str, dict[str, Any]], entity: str) -> Any:
 
 
 def _planned(
-    states: dict[str, dict[str, Any]], cfg: AlarmConfig, now: datetime, read_started_at: datetime,
+    states: dict[str, dict[str, Any]], cfg: AlarmConfig, now: datetime,
+    read_started_at: datetime | None,
 ) -> PlannedObservation | None:
-    # Read the selection atomically together with the enable switch, not from
-    # separate wake/nap/deadline helper GETs. Disabled is a current switch read.
+    # Evaluate one states response, not separate wake/nap/deadline helper GETs.
     enabled = _state(states, cfg.enabled_entity)
     if enabled == "off":
-        return PlannedObservation(read_started_at, read_started_at + TTL, "disabled")
+        observed = now if read_started_at is None else as_utc(read_started_at)
+        if not observed <= now < observed + TTL:
+            return None
+        return PlannedObservation(observed, observed + TTL, "disabled")
     if enabled != "on":
         return None
     if cfg.schedule_contract == "v1":
@@ -61,7 +71,11 @@ def _planned(
     kind = attributes.get("kind")
     if kind not in ("wake", "nap"):
         return None
-    observed = _instant(record.get("last_updated"))
+    changed = _instant(record.get("last_updated"))
+    if changed > now:
+        return None
+    # last_updated says when the entity changed, not when this GET saw it.
+    observed = changed if read_started_at is None else as_utc(read_started_at)
     target = _instant(record.get("state"))
     wake, wake_known = _helper_time(states, cfg.wake_utc_entity)
     nap, nap_known = _helper_time(states, cfg.nap_utc_entity)
@@ -69,12 +83,32 @@ def _planned(
     if not (wake_known and nap_known and skip_known):
         return None
     exact, other = (wake, nap) if kind == "wake" else (nap, wake)
-    if target != exact or target == skipped or target < now or not observed <= now < observed + TTL:
+    if target != exact or target == skipped or target <= now or not observed <= now < observed + TTL:
         return None
     if other is not None and now <= other <= target and other != skipped:
         return None  # the sensor may be racing a fresher helper selection
     # No deadline is claimed from separately written legacy helpers.
     return PlannedObservation(observed, observed + TTL, "scheduled", kind, target)
+
+
+def _disabled_wake_target(
+    states: dict[str, dict[str, Any]], cfg: AlarmConfig, now: datetime,
+    read_started_at: datetime | None, planned: PlannedObservation | None,
+) -> WakeTargetObservation | None:
+    if (
+        cfg.schedule_contract != "legacy" or read_started_at is None
+        or planned is None or planned.state != "disabled"
+    ):
+        return None
+    wake, wake_known = _helper_time(states, cfg.wake_utc_entity)
+    if not wake_known or wake is None or wake <= now:
+        return None
+    skipped, skip_known = _helper_time(states, cfg.skipped_utc_entity)
+    if skipped == wake:
+        return None
+    if not skip_known and _state(states, cfg.skipped_utc_entity) != "unknown":
+        return None
+    return WakeTargetObservation(planned.observed_at, planned.expires_at, wake, skip_known)
 
 
 def _id(value: object) -> str:
@@ -147,12 +181,16 @@ def observe_alarm(
     for entity in duplicates:
         states.pop(entity)
     try:
-        planned = _planned(states, cfg, now, read_started_at or now)
+        planned = _planned(states, cfg, now, read_started_at)
     except (ValueError, TypeError, OverflowError):
         planned = None
+    try:
+        target = _disabled_wake_target(states, cfg, now, read_started_at, planned)
+    except (ValueError, TypeError, OverflowError):
+        target = None
     try:
         playback = _playback(states.get(cfg.status_entity, {}), cfg, now) if cfg.status_entity else None
     except (ValueError, TypeError, OverflowError):
         playback = None
     # Legacy HA helper/receipt values do not establish an attributable phone ack.
-    return AlarmEvidence(planned=planned, playback=playback)
+    return AlarmEvidence(planned=planned, playback=playback, wake_target=target)

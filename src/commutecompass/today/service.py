@@ -129,7 +129,7 @@ class _EvidenceReader(pickle.Unpickler):
         if (
             module == "datetime" and name in {"datetime", "timedelta", "timezone"}
             or module == "commutecompass.today.evidence" and name in {
-                "AlarmEvidence", "PlannedObservation", "PlaybackObservation",
+                "AlarmEvidence", "PlannedObservation", "PlaybackObservation", "WakeTargetObservation",
             }
             or module == "commutecompass.today.projection" and name in {
                 "Commitment", "SourceObservation", "WakingDay",

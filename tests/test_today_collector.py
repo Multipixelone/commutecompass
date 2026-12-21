@@ -421,8 +421,9 @@ def test_collector_uses_only_verified_scheduled_commute_timing(
         assert timeline["usable_intervals"] == []
 
 
+@pytest.mark.parametrize("enabled", ["on", "off"])
 def test_collector_handoff_keeps_ha_observation_time_and_timeline_independent(
-    config: Config, monkeypatch: pytest.MonkeyPatch,
+    config: Config, monkeypatch: pytest.MonkeyPatch, enabled: str,
 ) -> None:
     config.calendars = []  # no calendar fetch or token refresh in this case
     config.alarm = AlarmConfig(enabled=True)
@@ -430,21 +431,29 @@ def test_collector_handoff_keeps_ha_observation_time_and_timeline_independent(
     config.home_assistant.base_url = "https://ha.example.invalid"
     config.home_assistant_token = "synthetic-ha-token"
     alarm = config.alarm
+    clock = _NOW
 
     def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal clock
         assert request.method == "GET"
         assert str(request.url) == "https://ha.example.invalid/api/states"
         assert request.headers["Authorization"] == "Bearer synthetic-ha-token"
-        return httpx.Response(200, json=[
-            {"entity_id": alarm.enabled_entity, "state": "on"},
-            {"entity_id": alarm.next_alarm_entity, "state": "2026-12-22T12:00:00Z",
-             "last_updated": "2026-12-21T16:41:00Z", "attributes": {"kind": "wake"}},
+        clock = _at("2026-12-21T16:42:02Z")
+        rows: list[dict[str, object]] = [
+            {"entity_id": alarm.enabled_entity, "state": enabled},
             {"entity_id": alarm.wake_utc_entity, "state": "2026-12-22T12:00:00Z"},
-            {"entity_id": alarm.nap_utc_entity, "state": "1970-01-01T00:00:00Z"},
-            {"entity_id": alarm.skipped_utc_entity, "state": "1970-01-01T00:00:00Z"},
-        ])
+            {"entity_id": alarm.skipped_utc_entity, "state": "1970-01-01T00:00:00Z"
+             if enabled == "on" else "unknown"},
+        ]
+        if enabled == "on":
+            rows.extend([
+                {"entity_id": alarm.next_alarm_entity, "state": "2026-12-22T12:00:00Z",
+                 "last_updated": "2026-12-21T09:00:00Z", "attributes": {"kind": "wake"}},
+                {"entity_id": alarm.nap_utc_entity, "state": "1970-01-01T00:00:00Z"},
+            ])
+        return httpx.Response(200, json=rows)
 
-    monkeypatch.setattr(today_service, "_clock", lambda: _NOW)
+    monkeypatch.setattr(today_service, "_clock", lambda: clock)
     monkeypatch.setattr(httpx, "Client", _client_for(upstream))
     result = today_service.collect(config, {})
     handed_off = today_service._read_worker_result(io.BytesIO(pickle.dumps(result)))
@@ -455,12 +464,25 @@ def test_collector_handoff_keeps_ha_observation_time_and_timeline_independent(
     ).body)
     assert document["timeline"]["availability"] == "unavailable"
     assert document["observed_at"] == "2026-12-21T16:42:30Z"
-    assert document["alarm"]["planned"] == {
-        "state": "scheduled", "kind": "wake", "wake_at": "2026-12-22T12:00:00Z",
-        "deadline_at": None, "observed_at": "2026-12-21T16:41:00Z",
-        "expires_at": "2026-12-21T16:44:00Z",
-    }
-    assert document["alarm"]["phone"]["state"] == "unknown"
+    alarm_wire = document["alarm"]
+    planned = alarm_wire["planned"]
+    if enabled == "on":
+        assert (planned["state"], planned["kind"], planned["wake_at"], planned["deadline_at"]) == (
+            "scheduled", "wake", "2026-12-22T12:00:00Z", None,
+        )
+        assert planned["observed_at"] == "2026-12-21T16:42:00Z"
+        assert now < _at(planned["expires_at"]) <= _at("2026-12-21T16:45:00Z")
+        assert "wake_target" not in alarm_wire
+    else:
+        assert planned["state"] == "disabled"
+        assert planned["kind"] is planned["wake_at"] is planned["deadline_at"] is None
+        target = alarm_wire["wake_target"]
+        assert (target["wake_at"], target["deadline_at"], target["skip_verified"]) == (
+            "2026-12-22T12:00:00Z", None, False,
+        )
+        assert target["observed_at"] == "2026-12-21T16:42:00Z"
+        assert now < _at(target["expires_at"]) <= _at("2026-12-21T16:45:00Z")
+    assert alarm_wire["phone"]["state"] == "unknown"
 
 
 def test_occurrence_id_survives_title_and_time_changes_but_is_namespaced() -> None:

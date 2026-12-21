@@ -44,7 +44,11 @@ The collector makes calendar and HA reads only in a bounded background process.
 Credential refresh is in memory; no real OAuth state, SQLite state, caches, HA
 helpers, alarms or notifications are written. Planned alarms require a fresh
 exact HA selection, coherent with its exact helper, or a fresh v1 schedule with
-no ambiguous nap/skip. Legacy deadline helpers are not atomic and are omitted.
+no ambiguous nap/skip. A successful live legacy read can verify an unchanged
+selection without renewing v1 or playback evidence. When the legacy switch is
+off, that read may include an informational `alarm.wake_target` for the future
+wake helper. It is not an active alarm; `skip_verified: false` means HA
+reported `unknown` for the skip helper. Legacy deadlines are omitted.
 Playback comes from the independently fresh checked advisory daemon status
 when it is already enabled; a heartbeat or ring mode alone is not proof.
 Phone remains unknown without independently attributable acknowledgement.

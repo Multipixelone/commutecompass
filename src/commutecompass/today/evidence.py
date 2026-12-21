@@ -52,10 +52,21 @@ class PlaybackObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class WakeTargetObservation:
+    """Informational legacy wake helper while alarm selection is disabled."""
+
+    observed_at: datetime
+    expires_at: datetime
+    wake_at: datetime
+    skip_verified: bool
+
+
+@dataclass(frozen=True, slots=True)
 class AlarmEvidence:
     planned: PlannedObservation | None = None
     phone: PhoneObservation | None = None
     playback: PlaybackObservation | None = None
+    wake_target: WakeTargetObservation | None = None
 
 
 def _iso(instant: datetime | None) -> str | None:
@@ -145,10 +156,29 @@ def _playback(now: datetime, item: PlaybackObservation | None) -> dict[str, obje
             "original_at": _iso(item.original_at), "checked_at": _iso(item.checked_at)}
 
 
+def _wake_target(
+    now: datetime, item: WakeTargetObservation | None, plan: dict[str, object] | None,
+) -> dict[str, object] | None:
+    if item is None or plan is None or plan["state"] != "disabled":
+        return None
+    if type(item.skip_verified) is not bool:
+        return None
+    try:
+        wake = as_utc(item.wake_at)
+        if wake <= now:
+            return None
+        fresh = _fresh(now, item.observed_at, item.expires_at, deadline=wake)
+    except (ValueError, TypeError, OverflowError):
+        return None  # Optional evidence cannot invalidate the other branches.
+    if fresh is None or fresh["observed_at"] != plan["observed_at"]:
+        return None
+    return {**fresh, "wake_at": _iso(wake), "deadline_at": None, "skip_verified": item.skip_verified}
+
+
 def alarm_document(now: datetime, evidence: AlarmEvidence) -> dict[str, object]:
     unknown = {"state": "unknown", "observed_at": None, "expires_at": None}
     plan = _planned(now, evidence.planned)
-    return {
+    document: dict[str, object] = {
         "planned": plan or {**unknown, "kind": None, "wake_at": None, "deadline_at": None},
         "phone": _phone(now, evidence.phone, plan) or {**unknown, "wake_at": None},
         "playback": _playback(now, evidence.playback) or {
@@ -156,3 +186,7 @@ def alarm_document(now: datetime, evidence: AlarmEvidence) -> dict[str, object]:
             "original_at": None, "checked_at": None,
         },
     }
+    target = _wake_target(now, evidence.wake_target, plan)
+    if target is not None:
+        document["wake_target"] = target
+    return document
