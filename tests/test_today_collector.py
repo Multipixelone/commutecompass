@@ -38,12 +38,13 @@ from commutecompass.today import (
     SnapshotStore,
     SourceObservation,
     WakingDay,
+    waking_day,
     weather_fetch,
 )
 from commutecompass.today import service as today_service
 from commutecompass.today.calendar import Timing, commitment_id, observe_calendar
 from commutecompass.today.schema import document_validator
-from commutecompass.today.weather import WeatherPolicy
+from commutecompass.today.weather import WeatherPolicy, parse_forecast
 
 _at = datetime.fromisoformat
 _NOW = _at("2026-12-21T16:42:00Z")
@@ -434,6 +435,120 @@ def test_collector_uses_only_verified_scheduled_commute_timing(
         assert timeline["usable_intervals"] == []
 
 
+@pytest.mark.parametrize("case", [
+    "self-created", "accepted-invite", "declined-invite", "tentative-rsvp", "tentative-event",
+    "rescheduled-start", "rescheduled-end", "prep-conflict", "prep-touches", "unplanned",
+    "duplicate-plan",
+])
+def test_return_weather_requires_a_confirmed_occurrence_and_its_exact_explicit_plan(
+    case: str, tmp_path: Path,
+) -> None:
+    now = _at("2026-10-31T16:42:00Z")
+    starts, ends = "2026-10-31T19:00:00-04:00", "2026-11-01T01:10:00-04:00"
+    raw_id = "synthetic-overnight-event"
+    event = _event_row(
+        raw_id,
+        "2026-10-31T19:05:00-04:00" if case == "rescheduled-start" else starts,
+        "2026-11-01T01:15:00-04:00" if case == "rescheduled-end" else ends,
+        status="tentative" if case == "tentative-event" else "confirmed",
+    )
+    if case in {"accepted-invite", "declined-invite", "tentative-rsvp"}:
+        response = {
+            "accepted-invite": "accepted", "declined-invite": "declined", "tentative-rsvp": "tentative",
+        }[case]
+        event["attendees"] = [
+            {"email": "other@example.invalid", "responseStatus": "accepted"},
+            {"email": "self@example.invalid", "self": True, "responseStatus": response},
+        ]
+    else:
+        event.update(creator={"self": True}, organizer={"self": True})
+    rows = [event]
+    if case in {"prep-conflict", "prep-touches"}:
+        # The next event itself starts after the planned return; only prep can collide.
+        rows.append(_event_row("remote", "2026-11-01T06:30:00Z", "2026-11-01T07:00:00Z"))
+
+    def scheduled(occurrence: Event) -> Timing:
+        identity = commitment_id(occurrence)
+        if occurrence.id == raw_id:
+            commitment = Commitment(
+                identity, occurrence.start, occurrence.end, mode="in_person",
+                prep_at=_at("2026-10-31T22:00:00Z"), leave_at=_at("2026-10-31T22:20:00Z"),
+            )
+        else:
+            commitment = Commitment(
+                identity, occurrence.start, occurrence.end, mode="remote",
+                prep_at=_at("2026-11-01T06:10:00Z" if case == "prep-conflict"
+                            else "2026-11-01T06:20:00Z"),
+            )
+        return Timing(now, now + timedelta(minutes=2), commitment)
+
+    source = observe_calendar(
+        _CAL, waking_day(now, today_service.ZONE), _LEAD,
+        fetch_page=lambda *_: {"items": rows}, plan=scheduled, clock=lambda: now,
+    )
+    (trip,) = (item for item in source.commitments if item.mode == "in_person")
+    # New York repeats 01:00. This plan is 45 minutes long even though the
+    # arrival's wall clock reads earlier than departure's, on the next date.
+    plan = f"""[[today.weather_advice.returns]]
+commitment_id = "{trip.occurrence_id}"
+commitment_start_at = "{starts}"
+commitment_end_at = "{ends}"
+start_at = "2026-11-01T01:35:00-04:00"
+end_at = "2026-11-01T01:20:00-05:00"
+"""
+    settings = tmp_path / "config.toml"
+    settings.write_text(
+        "[today.weather_advice]\nenabled = true\n"
+        + plan * (0 if case == "unplanned" else 2 if case == "duplicate-plan" else 1),
+        encoding="utf-8",
+    )
+    _, _, policy = today_service._read_today_settings(settings)
+    forecast_rows = [
+        ("2026-10-31T22:00:00Z", 91, 66), ("2026-10-31T23:00:00Z", 10, 63),
+        ("2026-11-01T00:00:00Z", 12, 64),
+        ("2026-11-01T05:00:00Z", 5, 50), ("2026-11-01T06:00:00Z", 70, 34),
+        ("2026-11-01T07:00:00Z", 85, 12),
+    ]
+    forecast = parse_forecast({
+        "utc_offset_seconds": 0,
+        "hourly_units": {
+            "time": "unixtime", "apparent_temperature": "°F", "precipitation_probability": "%",
+        },
+        "hourly": {
+            "time": [int(_at(at).timestamp()) for at, _, _ in forecast_rows],
+            "precipitation_probability": [probability for _, probability, _ in forecast_rows],
+            "apparent_temperature": [temperature for _, _, temperature in forecast_rows],
+        },
+    }, now)
+    result = today_service._read_worker_result(io.BytesIO(pickle.dumps(
+        today_service.Collection((source,), AlarmEvidence()),
+    )))
+    store = SnapshotStore(
+        lambda: now, validate_document=document_validator(), weather_policy=policy,
+    )
+    body = store.publish(today_service.ZONE, result.sources, weather_forecast=forecast).body
+    document = json.loads(body)
+    assert document["timeline"]["availability"] == "available"
+    (outbound,) = document["weather_advice"]["windows"]
+    assert (outbound["commitment_id"], outbound["kind"], outbound["advice"]) == (
+        trip.occurrence_id, "outbound", [],
+    )
+    for private in (raw_id, "other@example.invalid", "self@example.invalid", "return_confirmed"):
+        assert private.encode() not in body
+    if case in {"self-created", "accepted-invite", "prep-touches"}:
+        (window,) = document["return_weather_advice"]["windows"]
+        assert window == {
+            "commitment_id": trip.occurrence_id, "kind": "return", "evidence": "explicit_plan",
+            "commitment_start_at": "2026-10-31T23:00:00Z",
+            "commitment_end_at": "2026-11-01T05:10:00Z",
+            "start_at": "2026-11-01T05:35:00Z", "end_at": "2026-11-01T06:20:00Z",
+            "max_precipitation_probability_pct": 85, "min_apparent_temperature_f": 34,
+            "advice": ["raincoat", "layers"],
+        }
+    else:
+        assert "return_weather_advice" not in document
+
+
 @pytest.mark.parametrize("enabled", ["on", "off"])
 def test_collector_handoff_keeps_ha_observation_time_and_timeline_independent(
     config: Config, monkeypatch: pytest.MonkeyPatch, enabled: str,
@@ -556,7 +671,7 @@ def test_today_weather_is_explicit_opt_in_and_bad_settings_do_not_block_collecti
     assert bool(capsys.readouterr().err) == invalid
 
 
-@pytest.mark.parametrize("outcome", ["opt-out", "success", "nonzero-exit", "timeout"])
+@pytest.mark.parametrize("outcome", ["opt-out", "success", "nonzero-exit", "timeout", "oversize"])
 def test_weather_worker_is_opt_in_and_does_not_block_timeline_or_alarm_publication(
     config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -603,8 +718,8 @@ def test_weather_worker_is_opt_in_and_does_not_block_timeline_or_alarm_publicati
             if outcome == "timeout":
                 tick = 60.0  # Elapse the deadline without sleeping or advancing the Today clock.
                 raise TimeoutExpired("synthetic weather worker", timeout)
-            if outcome == "success":
-                self.output.write(b"2026-12-21T16:41:30Z\n" + json.dumps({
+            if outcome in {"success", "oversize"}:
+                payload = json.dumps({
                     "utc_offset_seconds": 0,
                     "hourly_units": {
                         "time": "unixtime", "apparent_temperature": "°F",
@@ -615,8 +730,20 @@ def test_weather_worker_is_opt_in_and_does_not_block_timeline_or_alarm_publicati
                                  for hour in (22, 23)],
                         "precipitation_probability": [5, 70], "apparent_temperature": [58, 60],
                     },
-                }).encode("utf-8"))
-            exit_code = 0 if outcome == "success" else 1
+                    "current_units": {
+                        "time": "unixtime", "interval": "seconds", "temperature_2m": "°F",
+                        "apparent_temperature": "°F", "weather_code": "wmo code",
+                    },
+                    "current": {
+                        "time": int(_at("2026-12-21T16:30:00Z").timestamp()), "interval": 900,
+                        "temperature_2m": 46, "apparent_temperature": 42, "weather_code": 3,
+                    },
+                }).encode("utf-8")
+                if outcome == "oversize":
+                    # Valid JSON must still fail the size check, not just JSON parsing.
+                    payload += b" " * 32_768
+                self.output.write(b"2026-12-21T16:41:30Z\n" + payload)
+            exit_code = 0 if outcome in {"success", "oversize"} else 1
             return exit_code
 
         def poll(self) -> int | None:
@@ -687,14 +814,17 @@ def test_weather_worker_is_opt_in_and_does_not_block_timeline_or_alarm_publicati
     ]
     first, second = snapshots
     assert "weather_advice" not in first
+    assert "weather_conditions" not in first
     if outcome == "success":
         weather = second["weather_advice"]
         assert weather["observed_at"] == "2026-12-21T16:41:30Z"
         (trip,) = weather["windows"]
         assert trip["commitment_id"] == "synthetic-shift"
         assert trip["advice"] == ["raincoat"]
+        assert second["weather_conditions"]["current"]["time"] == "2026-12-21T16:30:00Z"
     else:
         assert "weather_advice" not in second
+        assert "weather_conditions" not in second
     for document in snapshots:
         assert document["timeline"]["availability"] == "available"
         assert document["timeline"]["commitments"][0]["leave_at"] == "2026-12-21T22:20:00Z"

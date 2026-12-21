@@ -115,7 +115,10 @@ def collect(config: Config, leads: dict[str, timedelta]) -> Collection:
                     # earlier occurrence. Keep calendar facts, not old timings.
                     records = [replace(
                         source, covered_day=None, commitments=tuple(
-                            replace(item, mode="unknown", prep_at=None, leave_at=None)
+                            replace(
+                                item, mode="unknown", prep_at=None, leave_at=None,
+                                return_confirmed=False,
+                            )
                             for item in source.commitments
                         ),
                     ) for source in records]
@@ -259,8 +262,11 @@ def _run(
                 if result is None:
                     # Reports coverage lost; never gives a fresh timestamp to prior evidence.
                     result = Collection(missing, AlarmEvidence())
-                forecast = weather.current() if weather is not None else None
-                store.publish(ZONE, result.sources, alarm=result.alarm, weather_forecast=forecast)
+                forecast, hourly = weather.forecasts() if weather is not None else (None, None)
+                store.publish(
+                    ZONE, result.sources, alarm=result.alarm,
+                    weather_forecast=forecast, advice_forecast=hourly,
+                )
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
             stopping.wait(REFRESH_INTERVAL)

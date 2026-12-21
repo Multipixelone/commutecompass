@@ -43,6 +43,7 @@ class Commitment:
     mode: Mode = "unknown"
     prep_at: datetime | None = None
     leave_at: datetime | None = None
+    return_confirmed: bool = False  # Private calendar evidence; never serialized directly.
 
 
 @dataclass(frozen=True, slots=True)

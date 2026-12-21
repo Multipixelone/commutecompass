@@ -23,7 +23,20 @@ layers_below_f = 55
 
 The thresholds shown are defaults. A precipitation chance of **at least** 50% triggers the raincoat rule. A rounded apparent temperature **below** 55°F triggers layers. Both can apply. These rules are independent of the planner's `[weather]` departure buffer and never change alarms.
 
-Enabling advice requests a city forecast from [Open-Meteo](https://open-meteo.com/) roughly every 15 minutes using a fixed public NYC point, not your address or calendar. `weather_advice` in Today v1 describes up to eight known in-person trips from scheduled departure to event start. It is not route-specific and makes no assumption about the trip home. Missing hours, expired observations or unknown travel times mean no advice for that window, not a promise of dry weather. The forecast can be reused for at most 30 minutes; the schedule must still be current.
+Enabling advice requests a city forecast from [Open-Meteo](https://open-meteo.com/) roughly every 15 minutes using a fixed public NYC point, not your address or calendar. `weather_advice` in Today v1 describes up to eight known in-person trips from scheduled departure to event start. It is not route-specific and makes no assumption about the trip home. Missing hours, expired observations or unknown travel times mean no advice for that window, not a promise of dry weather. The forecast can be reused for at most 30 minutes; the schedule must still be current. `weather_conditions` carries a separate current model estimate and departure-hour samples. Current conditions can survive a missing timeline, but not an expired snapshot or a sample aged 30 minutes.
+
+For `return_weather_advice`, add one private plan per occurrence and reload the Today service configuration at restart. This example uses synthetic UTC times:
+
+```toml
+[[today.weather_advice.returns]]
+commitment_id = "fixture-c01"
+commitment_start_at = "2026-12-21T23:00:00Z"
+commitment_end_at = "2026-12-22T04:00:00Z"
+start_at = "2026-12-22T04:15:00Z"
+end_at = "2026-12-22T05:00:00Z"
+```
+
+Use the opaque ID and exact bounds of a confirmed, known in-person commitment in the fresh snapshot. Include explicit offsets. Departure must be within six hours after the event ends, and the trip must take at most six hours. Duplicate, rescheduled, conflicting or unconfirmed plans don't qualify. The journey is never inferred from an event ending. Advice stops when the parent leaves the timeline, including at waking-day rollover.
 
 ### Calendar coverage
 

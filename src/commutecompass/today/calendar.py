@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -87,6 +88,23 @@ def decode_event(item: object, calendar: CalendarSpec) -> Event | None:
     )
 
 
+def _return_confirmed(item: Mapping[str, object]) -> bool:
+    """Require positive occurrence-level evidence, independent of planner policy."""
+    if (
+        item.get("status") != "confirmed" or item.get("attendeesOmitted", False) is not False
+        or item.get("endTimeUnspecified", False) is not False
+    ):
+        return False
+    attendees = item.get("attendees", [])
+    if not isinstance(attendees, list) or not all(isinstance(row, dict) for row in attendees):
+        return False
+    if attendees:
+        own_rows = [row for row in attendees if row.get("self") is True]
+        return len(own_rows) == 1 and own_rows[0].get("responseStatus") == "accepted"
+    creator, organizer = item.get("creator"), item.get("organizer")
+    return all(isinstance(row, dict) and row.get("self") is True for row in (creator, organizer))
+
+
 def _all_day_date(value: object) -> date:
     if not isinstance(value, str):
         raise TypeError("invalid all-day date")
@@ -118,8 +136,9 @@ def observe_calendar(
     if ceiling < horizon:
         ceiling += timedelta(seconds=1)
     complete = max_prep_lead is not None
-    events: dict[str, tuple[Event, str | None]] = {}
+    events: dict[str, tuple[Event, str | None, bool]] = {}
     conflicted: set[str] = set()
+    observed_ids: Counter[str] = Counter()
     next_token: str | None = None
     seen_tokens: set[str] = set()
     got_page = False
@@ -144,6 +163,8 @@ def observe_calendar(
             break
         count += len(items)
         for item in items:
+            if isinstance(item, dict) and isinstance(raw_id := item.get("id"), str):
+                observed_ids[raw_id] += 1
             try:
                 event = decode_event(item, calendar)
             except (AttributeError, TypeError, ValueError, OverflowError):
@@ -161,7 +182,7 @@ def observe_calendar(
             label = None
             if event.display_title_override or item.get("summary") is not None:
                 label = _display_label(event.display_title)
-            events[event.id] = event, label
+            events[event.id] = event, label, _return_confirmed(item)
         token = page.get("nextPageToken")
         if token is None:
             break
@@ -177,7 +198,8 @@ def observe_calendar(
         return SourceObservation(calendar.id, None, None)
 
     commitments: list[Commitment] = []
-    for event, label in sorted(events.values(), key=lambda entry: (as_utc(entry[0].start), entry[0].id)):
+    ordered = sorted(events.values(), key=lambda entry: (as_utc(entry[0].start), entry[0].id))
+    for event, label, confirmed in ordered:
         try:
             timing = plan(event)
         except Exception:  # noqa: BLE001 - planning failure must not conceal calendar coverage loss
@@ -198,6 +220,12 @@ def observe_calendar(
                 commitments.append(replace(
                     item, label=label, start_at=as_utc(item.start_at), end_at=as_utc(item.end_at),
                     prep_at=prep, leave_at=as_utc(item.leave_at) if item.leave_at is not None else None,
+                    return_confirmed=(
+                        confirmed and observed_ids[event.id] == 1
+                        and item.occurrence_id == commitment_id(event)
+                        and as_utc(item.start_at) == as_utc(event.start)
+                        and as_utc(item.end_at) == as_utc(event.end)
+                    ),
                 ))
         if timing is None:
             complete = False

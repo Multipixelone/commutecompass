@@ -24,7 +24,8 @@ def write_weather_response(output: BinaryIO) -> None:
     """Child entry point: send no configuration, private inputs or credentials."""
     params = {
         "latitude": "40.7128", "longitude": "-74.0060",  # public New York City point
-        "hourly": "precipitation_probability,apparent_temperature",
+        "hourly": "precipitation_probability,apparent_temperature,temperature_2m",
+        "current": "temperature_2m,apparent_temperature,weather_code",
         "timezone": "GMT", "timeformat": "unixtime", "temperature_unit": "fahrenheit",
         "past_days": "1", "forecast_days": "3",
     }
@@ -67,6 +68,7 @@ class WeatherRefresh:
         self._thread = Thread(target=self._run, name="today-weather", daemon=True)
         self._lock = Lock()
         self._latest: Forecast | None = None
+        self._latest_hourly: Forecast | None = None
 
     def start(self) -> None:
         self._thread.start()
@@ -79,6 +81,11 @@ class WeatherRefresh:
         with self._lock:
             return self._latest
 
+    def forecasts(self) -> tuple[Forecast | None, Forecast | None]:
+        """Read one acquisition for conditions and the newest good hourly series for advice."""
+        with self._lock:
+            return self._latest, self._latest_hourly
+
     def _run(self) -> None:
         while not self._stopping.is_set():
             started = monotonic()
@@ -88,6 +95,11 @@ class WeatherRefresh:
                     with self._lock:
                         if self._latest is None or forecast.observed_at > self._latest.observed_at:
                             self._latest = forecast
+                        if forecast.hours and (
+                            self._latest_hourly is None
+                            or forecast.observed_at > self._latest_hourly.observed_at
+                        ):
+                            self._latest_hourly = forecast
             except Exception:  # noqa: BLE001 - weather failures must never affect Today
                 print("Today weather refresh unavailable", file=sys.stderr)
             self._stopping.wait(max(0, started + REFRESH_SECONDS - monotonic()))

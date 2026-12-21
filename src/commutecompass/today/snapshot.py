@@ -5,12 +5,19 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from threading import Lock
 
 from .evidence import AlarmEvidence, as_utc
 from .projection import SourceObservation, project_today
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES
-from .weather import Forecast, WeatherPolicy, weather_document
+from .weather import (
+    Forecast,
+    WeatherPolicy,
+    return_weather_document,
+    weather_conditions_document,
+    weather_document,
+)
 
 MAX_BODY_BYTES = 65_536
 _logger = logging.getLogger(__name__)
@@ -59,6 +66,7 @@ class SnapshotStore:
     def publish(
         self, timezone: str, sources: Sequence[SourceObservation], *,
         alarm: AlarmEvidence | None = None, weather_forecast: Forecast | None = None,
+        advice_forecast: Forecast | None = None,
     ) -> PublishedSnapshot:
         """Project, validate and atomically install; weather cannot block the base."""
         observed_at = self._now()
@@ -73,18 +81,38 @@ class SnapshotStore:
         # Validate the actual serialization, isolated from subsequent mutations
         # even if the validator takes ownership of its input object.
         self._validate_document(json.loads(body))
-        if self._weather_policy is not None and weather_forecast is not None:
-            try:
-                weather = weather_document(
-                    observed_at, document["timeline"], self._weather_policy, weather_forecast,
-                )
-                if weather is not None:
-                    enriched = _body({**document, "weather_advice": weather})
+        policy = self._weather_policy
+        hourly = advice_forecast if advice_forecast is not None else weather_forecast
+        if policy is not None:
+            timeline = document["timeline"]
+            # Keep the core and earlier enrichment if a later sibling cannot
+            # be added within the wire budget or fails validation.
+            enrichments: list[tuple[str, Callable[[], dict[str, object] | None]]] = []
+            if hourly is not None:
+                enrichments.extend((
+                    ("weather_advice", partial(
+                        weather_document, observed_at, timeline, policy, hourly,
+                    )),
+                    ("return_weather_advice", partial(
+                        return_weather_document, observed_at, timeline, sources, policy, hourly,
+                    )),
+                ))
+            if weather_forecast is not None:
+                enrichments.append(("weather_conditions", partial(
+                    weather_conditions_document, observed_at, timeline, weather_forecast,
+                )))
+            for name, project in enrichments:
+                try:
+                    value = project()
+                    if value is None:
+                        continue
+                    enriched = _body({**document, name: value})
                     if len(enriched) <= MAX_BODY_BYTES:
                         self._validate_document(json.loads(enriched))
+                        document[name] = value
                         body = enriched
-            except Exception:  # noqa: BLE001 - any optional weather error preserves the base
-                _logger.warning("Today weather advice omitted from snapshot")
+                except Exception:  # noqa: BLE001 - preserve base and earlier enrichments
+                    _logger.warning("Today %s omitted from snapshot", name)
         snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry))
         with self._lock:
             if not snapshot.observed_at <= self._now() < snapshot.expires_at:
