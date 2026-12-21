@@ -29,6 +29,7 @@ from .http import TodayServer
 from .planning import observe_planning, observe_timing
 from .projection import SourceObservation, waking_day
 from .schema import document_validator
+from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, validate_sleep_goal_minutes
 from .snapshot import SnapshotStore
 from .upstream import calendar_token, request_json
 
@@ -129,7 +130,8 @@ class _EvidenceReader(pickle.Unpickler):
         if (
             module == "datetime" and name in {"datetime", "timedelta", "timezone"}
             or module == "commutecompass.today.evidence" and name in {
-                "AlarmEvidence", "PlannedObservation", "PlaybackObservation", "WakeTargetObservation",
+                "AlarmEvidence", "DayAnchorObservation", "PlannedObservation", "PlaybackObservation",
+                "WakeTargetObservation",
             }
             or module == "commutecompass.today.projection" and name in {
                 "Commitment", "SourceObservation", "WakingDay",
@@ -183,11 +185,12 @@ def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
     return None
 
 
-def _parse_leads(path: Path) -> dict[str, timedelta]:
+def _parse_leads(path: Path) -> tuple[dict[str, timedelta], int]:
     with path.open("rb") as stream:
         raw = tomllib.load(stream).get("today", {})
-    if not isinstance(raw, dict) or set(raw) - {"max_prep_lead_seconds"}:
+    if not isinstance(raw, dict) or set(raw) - {"max_prep_lead_seconds", "sleep_goal_minutes"}:
         raise ValueError("invalid Today configuration")
+    goal = validate_sleep_goal_minutes(raw.get("sleep_goal_minutes", DEFAULT_SLEEP_GOAL_MINUTES))
     settings = raw.get("max_prep_lead_seconds", {})
     if not isinstance(settings, dict):
         raise TypeError("invalid Today prep-lead table")
@@ -196,12 +199,12 @@ def _parse_leads(path: Path) -> dict[str, timedelta]:
         if not calendar or type(seconds) is not int or seconds < 0:
             raise ValueError("invalid Today prep-lead attestation")
         result[calendar] = timedelta(seconds=seconds)
-    return result
+    return result, goal
 
 
-def _run(args: argparse.Namespace, config: Config) -> None:
+def _run(args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int) -> None:
     validate = document_validator()
-    store = SnapshotStore(_clock, validate_document=validate)
+    store = SnapshotStore(_clock, validate_document=validate, sleep_goal_minutes=sleep_goal_minutes)
     stopping = Event()
 
     def stop(signum: int, _frame: object) -> None:
@@ -235,7 +238,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         path = Path(args.config)
-        leads = _parse_leads(path)
+        leads, sleep_goal_minutes = _parse_leads(path)
         config = load_config(path)
         ids = [cal.id for cal in config.calendars if cal.enabled]
         if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
@@ -246,7 +249,7 @@ def main() -> int:
                 raise ValueError("Today collector result exceeds limit")
             sys.stdout.buffer.write(payload)
         else:
-            _run(args, config)
+            _run(args, config, sleep_goal_minutes=sleep_goal_minutes)
     except Exception:  # noqa: BLE001 - never log provider payloads, config values or secret paths
         print("Today service unavailable", file=sys.stderr)
         return 1

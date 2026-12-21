@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from commutecompass.timeutil import logical_day_window
 
 from .evidence import AlarmEvidence, alarm_document, as_utc
+from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, sleep_opportunity, validate_sleep_goal_minutes
 
 _TTL = timedelta(seconds=180)
 _ZONE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.+-]*(?:/[A-Za-z_][A-Za-z0-9_.+-]*)*")
@@ -178,10 +179,11 @@ def _commitment_document(item: Commitment) -> dict[str, object]:
 
 def _timeline(
     day: WakingDay, now: datetime, sources: Sequence[SourceObservation],
-) -> dict[str, object]:
+) -> tuple[dict[str, object], list[tuple[datetime, Commitment]]]:
     configured: set[str] = set()
     evidence: list[_Evidence] = []
     commitments: dict[str, Commitment] = {}
+    sleep_spans: list[tuple[datetime, Commitment]] = []
     for source in sources:
         if not source.source_id or source.source_id in configured:
             raise ValueError("source keys must be unique and nonempty")
@@ -192,11 +194,13 @@ def _timeline(
         evidence.append(record)
         for item in record.commitments:
             normalized = _normalize(item)
-            # Even an incomplete commute may have an observed prep or departure
-            # that puts it in the day. Use it for membership but do not publish
-            # any boundary unless the full timing is known.
-            begins = item.prep_at or item.leave_at or item.start_at
-            if not (as_utc(begins) < day.end and day.start < normalized.end_at):
+            if normalized.end_at <= day.start:
+                continue
+            # Protect known boundaries even for incomplete commutes and spans
+            # beyond this waking day; do not publish incomplete timing.
+            begins = as_utc(item.prep_at or item.leave_at or item.start_at)
+            sleep_spans.append((begins, normalized))
+            if begins >= day.end:
                 continue
             if normalized.occurrence_id in commitments:
                 raise ValueError("duplicate occurrence")
@@ -215,27 +219,47 @@ def _timeline(
         "expires_at": _timestamp(min((item.expires_at for item in evidence), default=None)),
         "commitments": [_commitment_document(item) for item in ordered],
         "usable_intervals": _intervals(day, ordered) if complete else [],
-    }
+    }, sleep_spans
 
 
 def project_today(
     now: datetime, timezone: str, sources: Sequence[SourceObservation], *,
-    alarm: AlarmEvidence | None = None,
+    alarm: AlarmEvidence | None = None, sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
 ) -> dict[str, object]:
     """Assemble a v1 document without consulting a clock or upstream source.
 
     ``now`` is the UTC assembly instant (other aware input instants are
-    normalized to UTC). Root expiry never renews branch deadlines.
+    normalized to UTC). Root expiry never renews branch deadlines. Sleep
+    opportunity inherits the root, planned alarm and timeline deadlines.
     """
+    goal_minutes = validate_sleep_goal_minutes(sleep_goal_minutes)
     now = as_utc(now)
     day = waking_day(now, timezone)
-    return {
+    timeline, sleep_spans = _timeline(day, now, sources)
+    alarm_evidence = alarm or AlarmEvidence()
+    alarm_state = alarm_document(now, alarm_evidence)
+    anchor = alarm_evidence.day_anchor
+    if (
+        "day_anchor" in alarm_state
+        and anchor is not None
+        and as_utc(anchor.scheduled_at) < day.start
+    ):
+        del alarm_state["day_anchor"]
+    document: dict[str, object] = {
         "version": 1,
         "source": "commutecompass",
         "observed_at": _timestamp(now),
         "expires_at": _timestamp(min(now + _TTL, day.end)),
         "timezone": timezone,
         "waking_day": {"start": _timestamp(day.start), "end": _timestamp(day.end)},
-        "timeline": _timeline(day, now, sources),
-        "alarm": alarm_document(now, alarm or AlarmEvidence()),
+        "timeline": timeline,
+        "alarm": alarm_state,
     }
+    if timeline["availability"] in ("available", "partial"):
+        opportunity = sleep_opportunity(
+            now, day.end, alarm_state["planned"], sleep_spans,
+            timeline_partial=timeline["availability"] == "partial", goal_minutes=goal_minutes,
+        )
+        if opportunity is not None:
+            document["sleep_opportunity"] = opportunity
+    return document

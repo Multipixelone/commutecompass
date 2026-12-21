@@ -8,6 +8,7 @@ from threading import Lock
 
 from .evidence import AlarmEvidence, as_utc
 from .projection import SourceObservation, project_today
+from .sleep import DEFAULT_SLEEP_GOAL_MINUTES
 
 MAX_BODY_BYTES = 65_536
 
@@ -30,9 +31,11 @@ class SnapshotStore:
 
     def __init__(
         self, clock: Callable[[], datetime], *, validate_document: Callable[[dict[str, object]], None],
+        sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
     ) -> None:
         self._clock = clock
         self._validate_document = validate_document
+        self._sleep_goal_minutes = sleep_goal_minutes
         self._lock = Lock()
         self._current: PublishedSnapshot | None = None
 
@@ -48,7 +51,9 @@ class SnapshotStore:
     ) -> PublishedSnapshot:
         """Project, validate and atomically install; failure leaves previous bytes alone."""
         observed_at = self._now()
-        document = project_today(observed_at, timezone, sources, alarm=alarm)
+        document = project_today(
+            observed_at, timezone, sources, alarm=alarm, sleep_goal_minutes=self._sleep_goal_minutes,
+        )
         raw_expiry = document["expires_at"]
         assert isinstance(raw_expiry, str)
         snapshot = PublishedSnapshot(

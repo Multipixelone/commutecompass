@@ -53,6 +53,24 @@ Playback comes from the independently fresh checked advisory daemon status
 when it is already enabled; a heartbeat or ring mode alone is not proof.
 Phone remains unknown without independently attributable acknowledgement.
 
+## Sleep opportunity (display only)
+
+`[today] sleep_goal_minutes = 480` is the default preference, configurable as
+an integer from 1 to 1440. It does not change wake scheduling or snoozes.
+For a fresh scheduled wake within 26 hours and a fresh available or partial
+timeline, `sleep_opportunity` describes the part of that goal still possible
+before the **first** alarm, starting no earlier than now or the end of known
+conflicting commitments. A zero-length window is omitted. Apply the root,
+timeline and plan deadlines on every read. `limited: true` means an upper
+bound: coverage may be incomplete, the wake may lie beyond the covered day,
+or the time of returning home may be unknown. No history or actual sleep is
+inferred.
+
+`alarm.planned.final_alarm_at`, when available, is a scheduled final ring,
+not the raw deadline or proof of playback. `alarm.day_anchor` identifies a
+scheduled wake from fresh daemon evidence, not a person's actual wake time.
+Neither field moves the 04:00 planning boundary.
+
 ## Synthetic Python API
 
 The service validates against a byte-for-byte copy of Commonplace

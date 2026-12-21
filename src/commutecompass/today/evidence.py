@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from commutecompass.alarm_contract import status_freshness_budget
+
 
 def as_utc(value: datetime) -> datetime:
     if not isinstance(value, datetime) or value.utcoffset() is None:
@@ -22,6 +24,7 @@ class PlannedObservation:
     kind: AlarmKind | None = None
     wake_at: datetime | None = None
     deadline_at: datetime | None = None
+    final_alarm_at: datetime | None = None  # scheduled final phase, not observed playback
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +65,21 @@ class WakeTargetObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class DayAnchorObservation:
+    """The scheduled origin of a daemon wake session, not an actual wake."""
+
+    observed_at: datetime
+    expires_at: datetime
+    scheduled_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class AlarmEvidence:
     planned: PlannedObservation | None = None
     phone: PhoneObservation | None = None
     playback: PlaybackObservation | None = None
     wake_target: WakeTargetObservation | None = None
+    day_anchor: DayAnchorObservation | None = None
 
 
 def _iso(instant: datetime | None) -> str | None:
@@ -102,8 +115,31 @@ def _planned(now: datetime, item: PlannedObservation | None) -> dict[str, object
     fresh = _fresh(now, item.observed_at, item.expires_at)
     if fresh is None:
         return None
-    return {**fresh, "state": item.state, "kind": item.kind,
-            "wake_at": _iso(item.wake_at), "deadline_at": _iso(item.deadline_at)}
+    result: dict[str, object] = {
+        **fresh, "state": item.state, "kind": item.kind,
+        "wake_at": _iso(item.wake_at), "deadline_at": _iso(item.deadline_at),
+    }
+    if item.state == "scheduled" and item.kind == "wake" and item.wake_at is not None:
+        final = _planned_final(now, item.wake_at, item.deadline_at, item.final_alarm_at)
+        if final is not None:
+            result["final_alarm_at"] = final
+    return result
+
+
+def _planned_final(
+    now: datetime, wake_at: datetime, deadline_at: datetime | None, final_at: datetime | None,
+) -> str | None:
+    if final_at is None:
+        return None
+    try:
+        final = as_utc(final_at)
+        if final < now or final < as_utc(wake_at):
+            return None
+        if deadline_at is not None and final > as_utc(deadline_at):
+            return None
+        return _iso(final)
+    except (ValueError, TypeError, OverflowError):
+        return None  # Optional evidence cannot invalidate a valid plan.
 
 
 def _phone(
@@ -120,6 +156,17 @@ def _phone(
             "wake_at": acknowledged}
 
 
+def playback_deadline(item: PlaybackObservation) -> datetime:
+    """Limit the status by the checked-at budget too when it claims running audio."""
+    budget = status_freshness_budget(item.poll_seconds)
+    deadline = as_utc(item.observed_at) + budget
+    if item.mode == "ringing" and item.player == "running" and not item.audio_failed:
+        if item.checked_at is None:
+            raise ValueError("missing playback check")
+        deadline = min(deadline, as_utc(item.checked_at) + budget)
+    return min(deadline, as_utc(item.expires_at))
+
+
 def _playback(now: datetime, item: PlaybackObservation | None) -> dict[str, object] | None:
     if item is None:
         return None
@@ -128,7 +175,6 @@ def _playback(now: datetime, item: PlaybackObservation | None) -> dict[str, obje
     if item.poll_seconds <= 0:
         raise ValueError("invalid daemon poll period")
     observed = as_utc(item.observed_at)
-    deadline = observed + timedelta(seconds=max(90, 3 * item.poll_seconds))
     if item.mode == "idle" and not item.audio_failed:
         state = "idle"
     elif item.mode == "snoozed" and item.session_id and item.original_at and not item.audio_failed:
@@ -141,7 +187,6 @@ def _playback(now: datetime, item: PlaybackObservation | None) -> dict[str, obje
         checked = as_utc(item.checked_at)
         if not as_utc(item.original_at) <= checked <= observed:
             raise ValueError("invalid playback check time")
-        deadline = min(deadline, checked + timedelta(seconds=max(90, 3 * item.poll_seconds)))
         state = "running"
     else:
         return None
@@ -149,7 +194,7 @@ def _playback(now: datetime, item: PlaybackObservation | None) -> dict[str, obje
         raise ValueError("future playback origin")
     if item.checked_at is not None and as_utc(item.checked_at) > observed:
         raise ValueError("future playback check")
-    fresh = _fresh(now, observed, item.expires_at, deadline=deadline)
+    fresh = _fresh(now, observed, item.expires_at, deadline=playback_deadline(item))
     if fresh is None:
         return None
     return {**fresh, "state": state, "session_id": item.session_id, "ring_id": item.ring_id,
@@ -175,6 +220,19 @@ def _wake_target(
     return {**fresh, "wake_at": _iso(wake), "deadline_at": None, "skip_verified": item.skip_verified}
 
 
+def _day_anchor(now: datetime, item: DayAnchorObservation | None) -> dict[str, object] | None:
+    if not isinstance(item, DayAnchorObservation):
+        return None
+    try:
+        scheduled = as_utc(item.scheduled_at)
+        if scheduled > as_utc(item.observed_at):
+            return None
+        fresh = _fresh(now, item.observed_at, item.expires_at)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return {**fresh, "scheduled_at": _iso(scheduled)} if fresh is not None else None
+
+
 def alarm_document(now: datetime, evidence: AlarmEvidence) -> dict[str, object]:
     unknown = {"state": "unknown", "observed_at": None, "expires_at": None}
     plan = _planned(now, evidence.planned)
@@ -189,4 +247,7 @@ def alarm_document(now: datetime, evidence: AlarmEvidence) -> dict[str, object]:
     target = _wake_target(now, evidence.wake_target, plan)
     if target is not None:
         document["wake_target"] = target
+    anchor = _day_anchor(now, evidence.day_anchor)
+    if anchor is not None:
+        document["day_anchor"] = anchor
     return document

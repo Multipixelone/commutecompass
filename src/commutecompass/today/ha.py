@@ -1,20 +1,29 @@
 """Allowlisted HA observations from a single, read-only state response."""
 
+import json
 import re
 from datetime import datetime, timedelta
 from typing import Any
 
-from commutecompass.alarm_contract import parse_schedule, parse_utc
-from commutecompass.alarm_daemon import _helper_time
+from commutecompass.alarm_contract import (
+    MANUAL_SNOOZE_SECONDS,
+    _reject_duplicates,
+    parse_schedule,
+    parse_utc,
+    status_freshness_budget,
+)
+from commutecompass.alarm_daemon import _helper_time, _manual_policy
 from commutecompass.config import AlarmConfig
 
 from .evidence import (
     TTL,
     AlarmEvidence,
+    DayAnchorObservation,
     PlannedObservation,
     PlaybackObservation,
     WakeTargetObservation,
     as_utc,
+    playback_deadline,
 )
 
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -28,6 +37,49 @@ def _instant(value: object) -> datetime:
 
 def _state(states: dict[str, dict[str, Any]], entity: str) -> Any:
     return states.get(entity, {}).get("state")
+
+
+def _window_final(
+    cfg: AlarmConfig, wake: datetime, deadline: datetime | None, manual_snoozes: int | None,
+) -> datetime | None:
+    if deadline is None:
+        return None
+    # Instants are UTC from the paired parsers. Explicit manual windows, even
+    # zero-snooze ones, use their own lead and never subtract the global lead.
+    if manual_snoozes is not None:
+        lead = timedelta(seconds=manual_snoozes * MANUAL_SNOOZE_SECONDS)
+        return deadline if deadline - wake == lead else None
+    if not cfg.window.enabled:
+        return None
+    first_lead = timedelta(minutes=cfg.window.first_alarm_lead_minutes)
+    final_lead = timedelta(minutes=cfg.window.deadline_lead_minutes)
+    if deadline - wake == first_lead and timedelta(0) <= final_lead < first_lead:
+        return deadline - final_lead
+    return None
+
+
+def _legacy_final(
+    states: dict[str, dict[str, Any]], cfg: AlarmConfig, wake: datetime,
+) -> datetime | None:
+    if not (
+        cfg.window.enabled and cfg.window.deadline_utc_entity and cfg.window.manual_policy_entity
+    ):
+        return None
+    try:
+        deadline, known = _helper_time(states, cfg.window.deadline_utc_entity)
+        if not known or deadline is None:
+            return None
+        policy = _state(states, cfg.window.manual_policy_entity)
+        if isinstance(policy, str) and policy:
+            # The daemon tolerates repeated JSON keys; ambiguous policy cannot
+            # corroborate an advisory final even if the last key would match.
+            json.loads(policy, object_pairs_hook=_reject_duplicates)
+        count, policy_known = _manual_policy(policy, wake, deadline)
+        if policy_known:
+            return _window_final(cfg, wake, deadline, count)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        pass  # Bad extensions must not erase the independently corroborated wake.
+    return None
 
 
 def _planned(
@@ -61,8 +113,12 @@ def _planned(
             return PlannedObservation(observed, observed + TTL, "none")
         if schedule.wake_at < now:
             return None
-        return PlannedObservation(observed, observed + TTL, "scheduled", "wake",
-                                  schedule.wake_at, schedule.deadline_at)
+        return PlannedObservation(
+            observed, observed + TTL, "scheduled", "wake", schedule.wake_at,
+            schedule.deadline_at, _window_final(
+                cfg, schedule.wake_at, schedule.deadline_at, schedule.manual_snoozes,
+            ),
+        )
 
     record = states.get(cfg.next_alarm_entity, {})
     attributes = record.get("attributes")
@@ -87,8 +143,10 @@ def _planned(
         return None
     if other is not None and now <= other <= target and other != skipped:
         return None  # the sensor may be racing a fresher helper selection
-    # No deadline is claimed from separately written legacy helpers.
-    return PlannedObservation(observed, observed + TTL, "scheduled", kind, target)
+    final = _legacy_final(states, cfg, target) if kind == "wake" else None
+    # Do not expose a separately written legacy helper as the paired deadline.
+    return PlannedObservation(observed, observed + TTL, "scheduled", kind, target,
+                              final_alarm_at=final)
 
 
 def _disabled_wake_target(
@@ -127,7 +185,7 @@ def _playback(record: dict[str, Any], cfg: AlarmConfig, now: datetime) -> Playba
     ):
         return None
     observed = parse_utc(attrs.get("observed_at"))
-    deadline = observed + min(TTL, timedelta(seconds=max(90, 3 * cfg.poll_seconds)))
+    deadline = observed + min(TTL, status_freshness_budget(cfg.poll_seconds))
     if not observed <= now < deadline:
         return None
     session, ring = attrs.get("session"), attrs.get("ring")
@@ -159,6 +217,40 @@ def _playback(record: dict[str, Any], cfg: AlarmConfig, now: datetime) -> Playba
     )
 
 
+def _day_anchor(
+    record: dict[str, Any], status: PlaybackObservation | None, now: datetime,
+) -> DayAnchorObservation | None:
+    if status is None:
+        return None
+    expires = playback_deadline(status)
+    if now >= expires:
+        return None
+    attrs = record["attributes"]  # Validated by _playback.
+    session = attrs.get("session")
+    if isinstance(session, dict) and session.get("kind") == "wake":
+        if status.original_at is not None:
+            return DayAnchorObservation(status.observed_at, expires, status.original_at)
+        return None
+    ended = attrs.get("ended")
+    wake = ended.get("wake") if isinstance(ended, dict) else None
+    if not isinstance(wake, dict) or wake.get("kind") != "wake":
+        return None
+    # These reasons require an active wake session; a cancellation or missed
+    # candidate can carry a terminal identity without ever starting a session.
+    reason, phase = wake.get("reason"), wake.get("phase")
+    if reason == "desktop_activity":
+        if phase not in ("legacy", "window", "final"):
+            return None
+    elif reason not in ("legacy_stop", "legacy_timeout") or phase != "legacy":
+        return None
+    if _id(wake.get("session_id")) == status.session_id:
+        return None
+    original, ended_at = parse_utc(wake.get("original_at")), parse_utc(wake.get("ended_at"))
+    if not original <= ended_at <= status.observed_at:
+        return None
+    return DayAnchorObservation(status.observed_at, expires, original)
+
+
 def observe_alarm(
     raw: object, cfg: AlarmConfig, now: datetime, *, read_started_at: datetime | None = None,
 ) -> AlarmEvidence:
@@ -169,6 +261,11 @@ def observe_alarm(
         cfg.enabled_entity, cfg.next_alarm_entity, cfg.status_entity, cfg.wake_utc_entity,
         cfg.nap_utc_entity, cfg.skipped_utc_entity, cfg.contract_entity, cfg.schedule_entity,
     }
+    if cfg.schedule_contract == "legacy" and cfg.window.enabled:
+        allowed.update(
+            entity for entity in (cfg.window.deadline_utc_entity, cfg.window.manual_policy_entity)
+            if entity
+        )
     states: dict[str, dict[str, Any]] = {}
     duplicates: set[str] = set()
     for item in raw:
@@ -188,9 +285,14 @@ def observe_alarm(
         target = _disabled_wake_target(states, cfg, now, read_started_at, planned)
     except (ValueError, TypeError, OverflowError):
         target = None
+    status = states.get(cfg.status_entity, {}) if cfg.status_entity else {}
     try:
-        playback = _playback(states.get(cfg.status_entity, {}), cfg, now) if cfg.status_entity else None
+        playback = _playback(status, cfg, now)
     except (ValueError, TypeError, OverflowError):
         playback = None
+    try:
+        anchor = _day_anchor(status, playback, now)
+    except (ValueError, TypeError, OverflowError):
+        anchor = None
     # Legacy HA helper/receipt values do not establish an attributable phone ack.
-    return AlarmEvidence(planned=planned, playback=playback, wake_target=target)
+    return AlarmEvidence(planned=planned, playback=playback, wake_target=target, day_anchor=anchor)
