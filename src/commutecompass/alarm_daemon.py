@@ -1052,8 +1052,12 @@ class AudioPlayer(Protocol):
     def tick(self) -> None:
         """Report local playback/worker failures without driving audio timing."""
 
-    def stop(self) -> None:
-        """Stop playback and restore saved volume/mute.  Idempotent."""
+    def stop(self) -> bool | None:
+        """Stop playback and restore saved volume/mute, raising on failure.
+
+        Return False when there is no positive cleanup evidence. A player that
+        returns None guarantees cleanup if called after its successful start.
+        """
 
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -1141,6 +1145,7 @@ class PipeWirePlayer:
         self._volume_failures = 0
         self._volume_degraded = False
         self._playback_retries = 0
+        self._cleanup_failed = False
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         result = self._runner(args)
@@ -1225,6 +1230,7 @@ class PipeWirePlayer:
 
     def start(self, profile: RingProfile | None = None) -> None:
         self.stop()
+        self._cleanup_failed = False
         if profile is None:
             self._curve = RingProfile(self._initial_volume, 0.0, float(self._ramp_seconds))
         else:
@@ -1297,13 +1303,15 @@ class PipeWirePlayer:
                 except Exception:
                     logger.exception("alarm audio restoration failed")
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self._stop.set()
         if self._worker is not None:
             self._worker.join()
             self._worker = None
         # No stale volume writes after restoration or during the next ring.
+        had_cleanup = self._proc is not None and self._saved is not None
         self._restore()
+        return had_cleanup and not self._cleanup_failed
 
     def _restore(self) -> None:
         errors: list[Exception] = []
@@ -1346,6 +1354,8 @@ class PipeWirePlayer:
             if restored:
                 self._saved = None
         if errors:
+            # A stop after failed worker restoration must not report success.
+            self._cleanup_failed = True
             raise errors[0]
 
 
@@ -1476,6 +1486,32 @@ class ActivityMonitor:
             self._directory = None
 
 
+def _dispatch_wake_dismissed_hook(command: str) -> None:
+    """Send a best-effort local event without waiting on the desktop."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime_dir):
+        return
+
+    def dispatch() -> None:
+        try:
+            subprocess.run(
+                [command],
+                env={
+                    "XDG_RUNTIME_DIR": runtime_dir,
+                    "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
+                },
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("alarm daemon: wake dismissal hook failed: %s", type(exc).__name__)
+
+    try:
+        Thread(target=dispatch, name="alarm-wake-dismissed", daemon=True).start()
+    except RuntimeError as exc:
+        logger.warning("alarm daemon: wake dismissal hook unavailable: %s", type(exc).__name__)
+
+
 @dataclass
 class AlarmDaemon:
     reader: Callable[[], Inputs]
@@ -1506,9 +1542,17 @@ class AlarmDaemon:
     _published_mode: Mode | None = None
     _window_done_pending: datetime | None = None
     lighting: BedroomLightingTransport | None = None
+    wake_dismissed_command: str | None = None
+    # Process-local only: neither cached ringing nor cached snooze proves cleanup.
+    _wake_cleanup: Literal["unknown", "pending", "clean", "blocked"] = field(
+        default="unknown", init=False,
+    )
 
     def __post_init__(self) -> None:
         self.state = self.cache.load()
+        if self.state.active_kind == "wake" and self.state.phase:
+            # A resumed wake cannot attest to cleanup from the previous process.
+            self._wake_cleanup = "blocked"
         self._audio_healthy = not self.state.audio_failed
         self._window_done_pending = self.state.window_done_pending
         self._resume_audio = self.state.mode == "ringing" and not self.state.audio_failed
@@ -1565,7 +1609,19 @@ class AlarmDaemon:
             self.cache.save(self.state)
         before_audio = self.state
         for action in actions:
+            if isinstance(action, StartRing) and not _same_instant(before.active, action.instant):
+                # A replacement can start in the same poll that ended the old alarm.
+                self._wake_cleanup = "unknown"
             self._apply(action)
+        if self.state.mode == "idle":
+            if (
+                self.wake_dismissed_command is not None
+                and self._wake_cleanup == "clean" and before.active_kind == "wake"
+                and any(isinstance(action, PublishWindowDone) for action in actions)
+            ):
+                # Use only the new desktop dismissal action, never the persisted HA retry.
+                _dispatch_wake_dismissed_hook(self.wake_dismissed_command)
+            self._wake_cleanup = "unknown"
         if self.retire_manual is not None:
             try:
                 self.retire_manual(inputs, before, self.state, now)
@@ -1578,6 +1634,8 @@ class AlarmDaemon:
             try:
                 self.player.tick()
             except Exception as exc:  # noqa: BLE001 — let HA's dead-man fallback fire
+                if self._wake_cleanup == "pending":
+                    self._wake_cleanup = "blocked"
                 self._audio_healthy = False
                 logger.error("alarm daemon: audio tick failed: %s", exc)
                 self._stop_audio()
@@ -1628,18 +1686,26 @@ class AlarmDaemon:
 
     def _apply(self, action: Action) -> None:
         if isinstance(action, StartRing):
+            track_wake = (
+                self.wake_dismissed_command is not None
+                and action.kind == "wake" and bool(self.state.phase)
+            )
             logger.info("alarm daemon: ringing for %s alarm at %s", action.kind or "?", action.instant.isoformat())
             try:
                 if action.profile is None:
                     self.player.start()
                 else:
                     self.player.start(action.profile)
+                if track_wake and self._wake_cleanup != "blocked":
+                    self._wake_cleanup = "pending"
                 self._audio_healthy = True
                 # A successful start may clear a failure left by an earlier
                 # process even if this cache did not contain that failure.
                 self._audio_reported = None
                 self._handled_pending = action.instant
             except Exception as exc:  # noqa: BLE001 — keep polling; HA fallback alerts
+                if track_wake:
+                    self._wake_cleanup = "blocked"
                 self._audio_healthy = False
                 logger.error("alarm daemon: audio start failed: %s", exc)
                 self._stop_audio()
@@ -1670,9 +1736,16 @@ class AlarmDaemon:
 
     def _stop_audio(self) -> None:
         try:
-            self.player.stop()
+            cleaned = self.player.stop()
         except Exception as exc:  # noqa: BLE001
+            if self._wake_cleanup != "unknown":
+                self._wake_cleanup = "blocked"
             logger.error("alarm daemon: audio stop failed: %s", exc)
+        else:
+            # Only cleanup of a player started for this wake can authorize speech.
+            # A failed stop stays blocked for the wake, even if called again.
+            if self._wake_cleanup == "pending":
+                self._wake_cleanup = "blocked" if cleaned is False else "clean"
 
     def activity(self, *_: object) -> None:
         """SIGUSR1 is process-local and never persisted as a button timestamp."""
@@ -1838,8 +1911,14 @@ def build_daemon(config: Config) -> AlarmDaemon:
     def publish_status(payload: dict[str, Any]) -> bool:
         return publish_entity(cfg.status_entity, payload)
 
+    wake_hook = os.environ.get("COMMUTECOMPASS_WAKE_DISMISSED_EXEC", "")
+    if wake_hook and not os.path.isabs(wake_hook):
+        logger.warning("alarm daemon: wake dismissal hook must be an absolute executable path")
+        wake_hook = ""
+
     return AlarmDaemon(
         reader=HAReader(base_url, token, cfg, lighting.observe if lighting is not None else None).read,
+        wake_dismissed_command=wake_hook or None,
         lighting=lighting,
         player=PipeWirePlayer(cfg.sink, sound, initial_volume=cfg.ramp_start_percent / 100,
                               ramp_seconds=cfg.ramp_seconds),
