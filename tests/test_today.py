@@ -552,6 +552,31 @@ def test_unix_listener_refuses_broad_parent_and_preserves_existing_entry(
     assert socket_path.read_text(encoding="utf-8") == "do not replace"
 
 
+def test_unix_listener_reader_group_matching_egid_starts_when_chown_denied(
+    socket_path: Path, today_contract: Draft202012Validator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A hardened unit may forbid chown entirely; when the socket is already
+    # created with the reader group (effective gid), startup must not need it.
+    reader_gid = os.getegid()
+    os.chown(socket_path.parent, -1, reader_gid)
+    socket_path.parent.chmod(0o710)
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    for name in ("chown", "fchown", "lchown"):
+        monkeypatch.setattr(os, name, denied)
+
+    store = SnapshotStore(_Clock(), validate_document=today_contract.validate)
+    with TodayServer(socket_path, store, reader_gid=reader_gid):
+        info = socket_path.stat()
+        assert stat.S_ISSOCK(info.st_mode)
+        assert stat.S_IMODE(info.st_mode) == 0o660
+        assert (info.st_uid, info.st_gid) == (os.geteuid(), reader_gid)
+        _assert_error(_request(socket_path), 503)
+    assert not socket_path.exists()
+
+
 def test_concurrent_unix_reads_keep_previous_bytes_until_validation_finishes(
     socket_path: Path, today_contract: Draft202012Validator,
 ) -> None:

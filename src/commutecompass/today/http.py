@@ -186,7 +186,7 @@ def _private_listener(path: Path, reader_gid: int | None) -> Iterator[socket.soc
                     if not stat.S_ISSOCK(pinned.st_mode) or _identity(pinned) != _identity(created):
                         raise OSError("Today socket entry changed during startup")
                     inode_path = f"/proc/self/fd/{entry}"
-                    if reader_gid is not None:
+                    if reader_gid is not None and pinned.st_gid != reader_gid:
                         os.chown(inode_path, -1, reader_gid)
                     os.chmod(inode_path, 0o600 if reader_gid is None else 0o660)
                     listener.settimeout(_ACCEPT_TIMEOUT)
