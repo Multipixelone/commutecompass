@@ -52,7 +52,9 @@ commutecompass-skill travel clear
 
 For the standalone CLI, use `commutecompass --config /path/to/config.toml travel …`. The override persists across restarts until you clear it. It does not change the host clock, calendar events or home timezone.
 
-Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Without route or preparation estimates the timeline can be partial; unknown time is not a promise of free time. NYC weather, commute reminders and automatic wake planning pause while away. Naps remain separate.
+Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Without route or preparation estimates the timeline can be partial; unknown time is not a promise of free time. NYC weather, commute reminders and automatic wake planning pause while away. Cached clients can show the prior schedule until their next successful refresh or its expiry (up to three minutes).
+
+Naps remain separate. For a relative nap, use `alarm nap 30`; `alarm nap --until HH:MM` still uses New York time. The [Home Assistant travel integration](docs/alarm-ha-contract.md#status-wire-format-and-consumer-rules) requires updated automations and fresh daemon status. Without them, Home Assistant can still send critical fallback notifications, start wake lighting, or shorten or reject naps based on the old prep time.
 
 **Check any existing phone and Home Assistant alarms yourself.** Pausing CommuteCompass does not recall alarms already copied to another device. After clearing travel mode, local wake playback stays paused until CommuteCompass publishes a fresh home schedule and reads matching values back from Home Assistant. A newly calculated fallback wake counts if the calendar is unavailable. Legacy installations must expose readable UTC wake and prep helpers, the applicable deadline helper, and the manual wake policy helper even for ordinary wakes. Missing or mismatched values leave local wakes paused. Run `commutecompass-skill alarm publish` to request one immediately if you use wake alarms.
 

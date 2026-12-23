@@ -385,6 +385,7 @@ state. Enable export explicitly with `[alarm] status_entity =
   "attributes": {
     "schema": 1,
     "revision": 12,
+    "travel_mode": "home",
     "observed_at": "2026-11-04T13:01:00Z",
     "session": {
       "id": "34d3d3db0cba4eedb39eb9986f71d7d7",
@@ -419,6 +420,18 @@ A terminal entry contains `session_id`, `original_at`, `kind`, `phase`,
 `ended` retains only the latest wake and latest nap. Audio failure is not
 completion. Export always builds the latest complete local snapshot rather than
 retrying an old body after a newer session begins.
+
+`travel_mode` is an additive schema-1 attribute: `home`, `away`,
+`rearm_pending` (back home but awaiting a verified schedule), or `unknown`.
+The daemon does not publish the destination or travel generation. A temporary
+read failure is not a dismissal. Confirmed travel can end an active wake with
+reason `travel_suppressed`; this is not desktop activity.
+
+Travel-aware HA consumers need a fresh, valid observation before suppressing
+wake fallback or releasing wake lighting for `away` or `rearm_pending`. Only
+`away` bypasses the home prep cap for new naps. Missing, stale, future or
+unknown status must not disable fallback or bypass the cap. Nap fallback stays
+independent. The daemon alone cannot change HA automations or phone alarms.
 
 Status is advisory. Export is attempted once per successful-input poll, after
 local transitions and audio actions, with an explicit 0.5-second HTTP timeout

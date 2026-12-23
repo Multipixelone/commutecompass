@@ -28,7 +28,7 @@ from unittest.mock import patch
 
 import pytest
 from test_alarm import _commute_plan, _config, _FakeHA, _nyc, _plan, _provider
-from test_alarm_daemon import T0, FakePlayer, S, _recorder, at
+from test_alarm_daemon import T0, FakePlayer, S, _recorder, at, helper_inputs
 
 from commutecompass.alarm import AlarmError, AlarmTravelSuppressed, compute_wake, publish
 from commutecompass.alarm_daemon import (
@@ -36,9 +36,12 @@ from commutecompass.alarm_daemon import (
     AlarmDaemon,
     DaemonState,
     Inputs,
+    Settings,
+    WindowSettings,
+    _retire_manual_control,
     inputs_from_states,
 )
-from commutecompass.alarm_state import load_last_publish
+from commutecompass.alarm_state import ManualWake, load_last_publish, load_manual, save_manual
 from commutecompass.config import Config
 from commutecompass.travel import TravelError, TravelState, clear_travel, read_travel, set_travel
 
@@ -416,3 +419,272 @@ def test_v1_rearm_follows_exact_schedule_readback(tmp_path: Path, commit: bool) 
                 publish(cfg, now=PUBLISH_AT,
                         plans_for_day=_provider({date(2026, 10, 15): [plan]}))
     assert read_travel(cfg) == replace(cleared, rearm_pending=not commit)
+
+
+# ─────────── Transient travel uncertainty vs confirmed travel ─────────────────
+
+WINDOW = Settings(window=WindowSettings())
+FINAL = at(37)  # First ring at T0 = FINAL - first_lead; final alarm at FINAL.
+
+
+@pytest.mark.parametrize("after_error", ["home", "home_after_restart", "away"])
+def test_travel_read_error_silences_then_recovers_only_at_home(
+    tmp_path: Path, after_error: str,
+) -> None:
+    # Defect: one unreadable travel read permanently ends a ringing home wake
+    # (losing its session and final deadline), or the wake keeps sounding while
+    # travel is unknown, or confirmed travel resurrects it afterwards.
+    cache = AlarmCache(tmp_path / "c.json")
+    travel: list[TravelState | None] = [HOME]
+
+    def read() -> TravelState:
+        state = travel[0]
+        if state is None:
+            raise TravelError("synthetic transient read failure")
+        return state
+
+    feed = helper_inputs(deadline_at=FINAL, deadline_known=True)
+    clock = [at(-1)]
+    player = FakePlayer()
+
+    def daemon() -> AlarmDaemon:
+        return AlarmDaemon(reader=lambda: feed, player=player, cache=cache, settings=WINDOW,
+                           read_travel_state=read, clock=lambda: clock[0])
+
+    d = daemon()
+    d.run_once()
+    clock[0] = at(0)
+    d.run_once()
+    ringing = d.state
+    assert ringing.mode == "ringing" and ringing.session is not None
+    session_id = ringing.session.id
+
+    travel[0], clock[0] = None, at(1)  # Uncertain: silence.
+    d.run_once()
+    assert player.events[-1] == "stop"
+
+    if after_error == "home_after_restart":
+        d = daemon()
+    travel[0] = AWAY if after_error == "away" else HOME
+    # Same cadence as an uninterrupted home window (auto-snooze at 20, re-ring at 30).
+    for minutes in (2, 5, 10, 20, 30, 36.5, 37, 38):
+        clock[0] = at(minutes)
+        d.run_once()
+
+    if after_error == "away":
+        assert player.events.count("start") == 1  # Never resurrected.
+        assert d.state.mode == "idle"
+        return
+    recovered = d.state
+    assert recovered.session is not None and recovered.session.id == session_id
+    assert recovered.active == T0 and recovered.deadline == FINAL
+    assert recovered.phase == "final" and recovered.mode == "ringing"
+    assert player.events[-1] == "start"
+    assert recovered.ended_wake is None
+
+
+# ─────────── Explicit master-off while away / rearm pending ───────────────────
+
+MANUAL_DEADLINE = _nyc(2026, 10, 15, 8, 30)
+MANUAL_NOW = _nyc(2026, 10, 15, 5)
+
+
+@pytest.mark.parametrize("travel", ["away", "rearm_pending"])
+@pytest.mark.parametrize("enabled", [False, True], ids=["master-off", "master-on"])
+def test_master_off_while_away_clears_manual_intent(
+    tmp_path: Path, travel: str, enabled: bool,
+) -> None:
+    # Defect: travel suppression also hides an explicit HA master-off, so a
+    # manual wake the user cancelled is republished after returning home.
+    # Merely entering travel (master still on) must keep the intent.
+    cfg = _config(tmp_path)
+    save_manual(cfg, ManualWake(MANUAL_DEADLINE))
+    feed = [Inputs(ha_ok=True, enabled=True)]
+    d = _daemon(tmp_path, lambda: read_travel(cfg), lambda: feed[0],
+                retire_manual=lambda i, b, a, n: _retire_manual_control(cfg, i, b, a, n),
+                clock=lambda: MANUAL_NOW)
+    d.run_once()  # Home, master on.
+
+    set_travel(cfg, "Europe/London")
+    if travel == "rearm_pending":
+        assert clear_travel(cfg).rearm_pending
+    d.run_once()  # Transition tick, master still on.
+    assert load_manual(cfg, MANUAL_NOW) is not None
+
+    feed[0] = Inputs(ha_ok=True, enabled=enabled)
+    d.run_once()
+    assert (load_manual(cfg, MANUAL_NOW) is not None) is enabled
+
+
+# ─────────── Status export ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("travel", "expected"), [
+    (lambda: HOME, "home"),
+    (lambda: AWAY, "away"),
+    (lambda: REARM, "rearm_pending"),
+    (_unreadable, "unknown"),
+], ids=["home", "away", "rearm-pending", "unreadable"])
+def test_status_export_reports_travel_mode_without_details(
+    tmp_path: Path, travel: Any, expected: str,
+) -> None:
+    # Defect: the HA status sensor omits travel mode (so HA cannot tell a
+    # deliberately silent ringer from a broken one), misreports a read error as
+    # home/away, or leaks the destination zone or travel generation.
+    exported: list[dict[str, Any]] = []
+    d = _daemon(tmp_path, travel, lambda: Inputs(ha_ok=True, enabled=True),
+                publish_status=_recorder(exported), clock=lambda: at(-60))
+    d.run_once()
+    assert exported, "healthy HA poll must publish status"
+    payload = exported[-1]
+    assert payload["attributes"]["travel_mode"] == expected
+    dumped = json.dumps(payload, default=str)
+    for secret in ("Europe/London", "London", GEN_A, GEN_B):
+        assert secret not in dumped
+
+
+# ─────────── Wake/nap sharing across transient travel uncertainty ─────────────
+
+NAP = at(120)  # 09:00, after the 07:00 wake.
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restart"])
+def test_transient_error_with_future_nap_still_rings_wake_on_time(
+    tmp_path: Path, restart: bool,
+) -> None:
+    # Defect: an unreadable travel read at 06:59 parks the cached 07:00 wake
+    # behind the single pending slot now held by a later nap, so the wake
+    # never comes back even though travel is stably home before 07:00.
+    cache = AlarmCache(tmp_path / "c.json")
+    travel: list[TravelState | None] = [HOME]
+
+    def read() -> TravelState:
+        state = travel[0]
+        if state is None:
+            raise TravelError("synthetic transient read failure")
+        return state
+
+    feed = helper_inputs(nap=NAP, deadline_at=FINAL, deadline_known=True)
+    clock = [at(-2)]
+    player = FakePlayer()
+
+    def daemon() -> AlarmDaemon:
+        return AlarmDaemon(reader=lambda: feed, player=player, cache=cache, settings=WINDOW,
+                           read_travel_state=read, clock=lambda: clock[0])
+
+    d = daemon()
+    d.run_once()
+    assert d.state.pending == T0 and d.state.pending_kind == "wake"
+
+    travel[0], clock[0] = None, at(-1)
+    d.run_once()
+    if restart:
+        d = daemon()
+    travel[0] = HOME
+    for minutes in (-0.5, 0):
+        clock[0] = at(minutes)
+        d.run_once()
+    assert player.events == ["start"]
+    assert d.state.active == T0 and d.state.active_kind == "wake"
+    assert d.state.mode == "ringing" and d.state.deadline == FINAL
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restart"])
+@pytest.mark.parametrize("window", [True, False], ids=["window", "legacy"])
+def test_nap_stop_during_uncertainty_does_not_control_restored_wake(
+    tmp_path: Path, window: bool, restart: bool,
+) -> None:
+    # Defect: the HA stop that ended a nap while the wake was suspended stays
+    # visible in HA (persistent button timestamp, newer than the wake's
+    # ring_started) and, once home is confirmed, is replayed against the
+    # restored wake: a window snooze is consumed, or a legacy wake dismissed.
+    cache = AlarmCache(tmp_path / "c.json")
+    travel: list[TravelState | None] = [HOME]
+
+    def read() -> TravelState:
+        state = travel[0]
+        if state is None:
+            raise TravelError("synthetic transient read failure")
+        return state
+
+    extra: dict[str, Any] = {"deadline_at": FINAL, "deadline_known": True} if window else {}
+    nap_at = at(1)
+    feed = [helper_inputs(**extra)]
+    clock = [at(-1)]
+    player = FakePlayer()
+    settings = WINDOW if window else S
+
+    def daemon() -> AlarmDaemon:
+        return AlarmDaemon(reader=lambda: feed[0], player=player, cache=cache,
+                           settings=settings, read_travel_state=read, clock=lambda: clock[0])
+
+    d = daemon()
+    d.run_once()
+    clock[0] = at(0)
+    d.run_once()
+    wake = d.state
+    assert wake.mode == "ringing" and wake.active == T0 and wake.session is not None
+
+    # Uncertain at +1: wake silenced, the nap due now rings on the shared player.
+    travel[0], clock[0] = None, at(1)
+    feed[0] = helper_inputs(nap=nap_at, **extra)
+    d.run_once()
+    assert d.state.active_kind == "nap" and d.state.mode == "ringing"
+
+    # HA stop at +2 ends the nap; HA keeps reporting the stop timestamp.
+    stop = at(1.9)
+    feed[0] = helper_inputs(nap=nap_at, stop_pressed_at=stop, **extra)
+    clock[0] = at(2)
+    d.run_once()
+    assert d.state.active_kind != "nap"
+
+    if restart:
+        d = daemon()
+    travel[0], clock[0] = HOME, at(2.5)
+    d.run_once()
+    restored = d.state
+    assert restored.active == T0 and restored.active_kind == "wake"
+    assert restored.session is not None and restored.session.id == wake.session.id
+    assert restored.mode == "ringing" and restored.snoozes == 0
+    assert restored.ended_wake is None
+    assert player.events[-1] == "start"
+
+    # A genuinely new control after recovery still works.
+    feed[0] = helper_inputs(nap=nap_at, stop_pressed_at=stop,
+                            snooze_pressed_at=at(2.9), **extra)
+    clock[0] = at(3)
+    d.run_once()
+    assert d.state.mode == "snoozed" and d.state.snoozes == 1
+    assert d.state.active == T0 and player.events[-1] == "stop"
+
+
+def test_home_restart_in_final_keeps_ring_identity(tmp_path: Path) -> None:
+    # Defect: restarting the daemon while the final alarm rings at home (within
+    # recovery expiry) re-enters the final as a new ring, minting a new ring id
+    # / ring_started (a fresh notification token) instead of resuming it.
+    cache = AlarmCache(tmp_path / "c.json")
+    feed = helper_inputs(deadline_at=FINAL, deadline_known=True)
+    clock = [at(-1)]
+    player = FakePlayer()
+
+    def daemon() -> AlarmDaemon:
+        return AlarmDaemon(reader=lambda: feed, player=player, cache=cache, settings=WINDOW,
+                           read_travel_state=lambda: HOME, clock=lambda: clock[0])
+
+    d = daemon()
+    for minutes in (-1, 0, 37):
+        clock[0] = at(minutes)
+        d.run_once()
+    final = d.state
+    assert final.phase == "final" and final.mode == "ringing"
+    assert final.ring is not None and final.session is not None
+
+    clock[0] = at(38)  # Within the stale limit of the final alarm.
+    resumed = daemon()
+    resumed.run_once()
+    state = resumed.state
+    assert state.phase == "final" and state.mode == "ringing"
+    assert state.ring is not None and state.ring.id == final.ring.id
+    assert state.session is not None and state.session.id == final.session.id
+    assert state.ring_started == final.ring_started
+    assert player.events[-1] == "start"  # Audio resumes under the same ring.

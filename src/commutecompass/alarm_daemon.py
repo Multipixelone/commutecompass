@@ -81,6 +81,7 @@ _UNKNOWN_STATES = frozenset({"", "unknown", "unavailable", "none", "null"})
 
 Mode = Literal["idle", "ringing", "snoozed"]
 Phase = Literal["", "window", "final"]
+TravelMode = Literal["home", "away", "rearm_pending", "unknown"]
 
 
 # ─────────── Inputs from HA ────────────────────────────────────────────────────
@@ -353,6 +354,8 @@ class DaemonState:
     deadline: datetime | None = None
     phase: Phase = ""
     pending_deadline: datetime | None = None
+    # A cached nap may coexist with a recovered pending wake while HA is offline.
+    extra_nap_at: datetime | None = None
     # ISO-UTC instants already rung (or skipped as stale) — never re-ring.
     done: tuple[str, ...] = ()
     revision: int = 0
@@ -363,8 +366,14 @@ class DaemonState:
     manual_snoozes: int | None = None
     pending_manual_snoozes: int | None = None
     accepted_control_at: datetime | None = None
+    # Persistent HA controls from a wake interruption, not part of its snooze budget.
+    wake_controls_through: datetime | None = None
     # Cached wakes are valid only in the home generation that observed them.
     travel_generation: str = ""
+    travel_mode: TravelMode = "home"
+    # A wake silenced due to uncertainty, separate from the live nap scheduler.
+    # A snapshot never nests another suspended wake.
+    suspended_wake: DaemonState | None = None
 
     def is_done(self, instant: datetime) -> bool:
         return _key(instant) in self.done
@@ -445,6 +454,17 @@ class AlarmCache:
             return DaemonState()
         if not isinstance(raw, dict):
             return DaemonState()
+        state = self._decode(raw)
+        saved_wake = raw.get("suspended_wake")
+        if isinstance(saved_wake, dict):
+            try:
+                state = replace(state, suspended_wake=_wake_snapshot(self._decode(saved_wake)))
+            except ValueError:
+                logger.warning("alarm daemon: ignoring invalid suspended wake in cache")
+        return state
+
+    @staticmethod
+    def _decode(raw: dict[str, Any]) -> DaemonState:
         pending = parse_ha_datetime(raw.get("pending"))
         done = raw.get("done")
         mode = raw.get("mode")
@@ -504,15 +524,23 @@ class AlarmCache:
             ended_wake=_load_terminal(raw.get("ended_wake")),
             ended_nap=_load_terminal(raw.get("ended_nap")),
             pending_deadline=parse_ha_datetime(raw.get("pending_deadline")),
+            extra_nap_at=parse_ha_datetime(raw.get("extra_nap_at")),
+            wake_controls_through=parse_ha_datetime(raw.get("wake_controls_through")),
             done=tuple(str(d) for d in done)[-_DONE_MAX:] if isinstance(done, list) else (),
             travel_generation=str(raw.get("travel_generation") or ""),
+            travel_mode=_cached_travel_mode(raw.get("travel_mode")),
         )
 
-    def save(self, state: DaemonState) -> None:
-        data = {
+    @staticmethod
+    def _encode(state: DaemonState) -> dict[str, Any]:
+        return {
             "pending": state.pending.isoformat() if state.pending else None,
             "pending_kind": state.pending_kind,
+            "extra_nap_at": state.extra_nap_at.isoformat() if state.extra_nap_at else None,
+            "wake_controls_through": (state.wake_controls_through.isoformat()
+                                      if state.wake_controls_through else None),
             "travel_generation": state.travel_generation,
+            "travel_mode": state.travel_mode,
             "done": list(state.done),
             "mode": state.mode,
             "enabled": state.enabled,
@@ -540,6 +568,11 @@ class AlarmCache:
                 state.pending_deadline.isoformat() if state.pending_deadline else None
             ),
         }
+
+    def save(self, state: DaemonState) -> None:
+        data = self._encode(state)
+        if state.suspended_wake is not None:
+            data["suspended_wake"] = self._encode(state.suspended_wake)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
@@ -662,7 +695,13 @@ def _cancelled(
 def _idle(state: DaemonState) -> DaemonState:
     return replace(state, mode="idle", active=None, active_kind="", ring_started=None,
                    snooze_until=None, snoozes=0, deadline=None, phase="",
-                   manual_snoozes=None, accepted_control_at=None)
+                   manual_snoozes=None, accepted_control_at=None, wake_controls_through=None)
+
+
+def _drop_pending(state: DaemonState) -> DaemonState:
+    return replace(state, pending=None, pending_kind="", pending_deadline=None,
+                   pending_manual_snoozes=None)
+
 
 def _minus(instant: datetime, delta: timedelta) -> datetime:
     """Absolute-time subtraction (DST-safe), returned in ``instant``'s zone."""
@@ -801,7 +840,8 @@ def _window_step(
 
 
 def _step(
-    state: DaemonState, now: datetime, inputs: Inputs, settings: Settings
+    state: DaemonState, now: datetime, inputs: Inputs, settings: Settings,
+    *, recovered_final: datetime | None = None,
 ) -> tuple[DaemonState, list[Action]]:
     """Advance one poll; HA's future-only sensor is a hint, helpers are authority."""
     actions: list[Action] = []
@@ -815,7 +855,7 @@ def _step(
             actions.append(StopRing("disabled"))
         if state.mode != "idle":
             actions.append(PublishState("idle"))
-        return replace(_idle(state), pending=None, pending_kind=""), actions
+        return replace(_drop_pending(_idle(state)), extra_nap_at=None), actions
 
     # Explicit skips/clears cancel active wakes; replacement publications do not.
     # Nap rescheduling retains its existing cancellation behavior.
@@ -887,30 +927,45 @@ def _step(
     candidates: list[tuple[datetime, str]] = []
     if state.pending is not None:
         candidates.append((state.pending, state.pending_kind))
+    if state.extra_nap_at is not None and not _cancelled(state.extra_nap_at, "nap", inputs):
+        candidates.append((state.extra_nap_at, "nap"))
     if inputs.ha_ok:
         for instant, kind, known in ((inputs.wake_at, "wake", inputs.wake_known),
                                      (inputs.nap_at, "nap", inputs.nap_known)):
             if known and instant is not None and not _cancelled(instant, kind, inputs):
                 candidates.append((instant, kind))
     candidates = [(t, k) for t, k in candidates if not state.is_done(t)]
-    due = sorted(((t, k) for t, k in candidates if _le(t, now)), key=lambda pair: _key(pair[0]))
+    # Only a bounded recovered final takes precedence over ordinary due alarms.
+    due = sorted(
+        ((t, k) for t, k in candidates if _le(t, now)),
+        key=lambda pair: (not (pair[1] == "wake" and _same_instant(pair[0], recovered_final)),
+                          _key(pair[0])),
+    )
     future = sorted(((t, k) for t, k in candidates if not _le(t, now)), key=lambda pair: _key(pair[0]))
 
-    # The sensor cannot add/withdraw alarms: only UTC helpers supply new
-    # deadlines. Unknown authority preserves existing cached candidates.
+    # Keep the wake metadata in the primary slot while both cached candidates
+    # are future. Due candidates still compete by instant, regardless of slot.
     pending, kind = future[0] if future else (None, "")
+    if state.extra_nap_at is not None:
+        pending, kind = next(((t, k) for t, k in future if k == "wake"), (pending, kind))
     pending_deadline = (
         _commute_deadline(pending, kind, inputs, state, settings) if pending is not None else None
     )
-    deadlines = {_key(t): _commute_deadline(t, k, inputs, state, settings) for t, k in due}
-    counts = {_key(t): _manual_count(t, k, inputs, state) for t, k in due}
+    deadlines = {(_key(t), k): _commute_deadline(t, k, inputs, state, settings) for t, k in due}
+    counts = {(_key(t), k): _manual_count(t, k, inputs, state) for t, k in due}
     pending_count = _manual_count(pending, kind, inputs, state) if pending is not None else None
+    # Keep the offline nap candidate when the restored wake wins the pending slot.
+    cached_nap = state.extra_nap_at
+    if cached_nap is not None and (
+        kind == "nap" or not any(k == "nap" and _same_instant(t, cached_nap) for t, k in future)
+    ):
+        cached_nap = None
     state = replace(state, pending=pending, pending_kind=kind, pending_deadline=pending_deadline,
-                    pending_manual_snoozes=pending_count)
+                    pending_manual_snoozes=pending_count, extra_nap_at=cached_nap)
     for instant, kind in due:
         state = _mark_done(state, instant)
-        anchor = deadlines[_key(instant)]
-        count = counts[_key(instant)]
+        anchor = deadlines[(_key(instant), kind)]
+        count = counts[(_key(instant), kind)]
         if anchor is not None:
             final_at = (anchor if count is not None else
                         _minus(anchor, (settings.window or WindowSettings()).deadline_lead))
@@ -942,11 +997,32 @@ def _terminal(session: SessionStatus, now: datetime, reason: str) -> TerminalSta
                           session.locked_deadline_at, now, reason)
 
 
+def _travel_mode(current: TravelState | None, previous: TravelState | None) -> TravelMode:
+    if current is None:
+        return "unknown"
+    if current.zone is not None:
+        return "away"
+    if current.rearm_pending:
+        return "rearm_pending"
+    return "home" if current == previous else "unknown"
+
+
+def _cached_travel_mode(raw: object) -> TravelMode:
+    # Older caches predate travel status. Never export arbitrary cached strings.
+    if raw == "away":
+        return "away"
+    if raw == "rearm_pending":
+        return "rearm_pending"
+    if raw == "unknown":
+        return "unknown"
+    return "home"
+
+
 def _status_semantics(state: DaemonState) -> tuple[object, ...]:
     """Revision tracks exported meaning, not observation/check times or delivery attempts."""
     ring = replace(state.ring, checked_at=None) if state.ring is not None else None
     return (state.mode, state.session, ring, state.audio_failed, state.snooze_until,
-            state.ended_wake, state.ended_nap)
+            state.ended_wake, state.ended_nap, state.travel_mode)
 
 
 def _advance_revision(previous: DaemonState, current: DaemonState) -> DaemonState:
@@ -968,7 +1044,8 @@ def _record_terminal(state: DaemonState, terminal: TerminalStatus) -> DaemonStat
 
 
 def step(
-    state: DaemonState, now: datetime, inputs: Inputs, settings: Settings
+    state: DaemonState, now: datetime, inputs: Inputs, settings: Settings,
+    *, recovered_final: datetime | None = None,
 ) -> tuple[DaemonState, list[Action]]:
     """Advance scheduling and persistable logical identities, independent of HA export."""
     if state.active is not None and state.session is None:
@@ -976,7 +1053,17 @@ def step(
     if state.mode == "ringing" and state.ring is None and state.ring_started is not None:
         state = replace(state, ring=RingStatus(uuid4().hex, state.ring_started))
     previous = state
-    state, actions = _step(state, now, inputs, settings)
+    if state.active_kind == "wake" and state.wake_controls_through is not None:
+        # Button states are persistent; don't hand a nap's controls to a resumed wake.
+        watermark = state.wake_controls_through
+        inputs = replace(
+            inputs,
+            stop_pressed_at=(inputs.stop_pressed_at
+                             if _after(inputs.stop_pressed_at, watermark) else None),
+            snooze_pressed_at=(inputs.snooze_pressed_at
+                               if _after(inputs.snooze_pressed_at, watermark) else None),
+        )
+    state, actions = _step(state, now, inputs, settings, recovered_final=recovered_final)
     reason = ""
     if previous.active is not None and not _same_instant(state.active, previous.active):
         if not state.enabled:
@@ -1492,10 +1579,9 @@ class ActivityMonitor:
 
 
 def _mask_wake_inputs(inputs: Inputs) -> Inputs:
-    """Hide all wake authority while travel suppresses wakes; naps pass through.
+    """Hide wake scheduling authority while leaving nap inputs intact.
 
-    ``wake_known=False`` is "no knowledge", never an explicit clear, so manual
-    intent is not retired and no cancellation is inferred from it.
+    Explicit HA controls are handled separately using the unmasked inputs.
     """
     return replace(
         inputs, wake_at=None, wake_known=False, deadline_at=None, deadline_known=False,
@@ -1505,30 +1591,145 @@ def _mask_wake_inputs(inputs: Inputs) -> Inputs:
     )
 
 
-def _suppress_wakes(
-    state: DaemonState, now: datetime,
-) -> tuple[DaemonState, list[Action]]:
-    """Silence an active wake and drop a cached pending wake; never touch naps.
+def _wake_snapshot(state: DaemonState) -> DaemonState | None:
+    """Keep wake scheduling and identity separate from the live nap state."""
+    if state.active_kind == "nap":
+        state = replace(_idle(state), session=None, ring=None)
+    if state.pending_kind == "nap":
+        state = _drop_pending(state)
+    if state.active is None and state.pending is None:
+        return None
+    snapshot = _restore_wake(DaemonState(travel_generation=state.travel_generation), state)
+    ring = replace(state.ring, playback="stopped", checked_at=None) if state.ring else None
+    return replace(snapshot, ring=ring)
 
-    Nothing is marked done (``done`` is keyed by instant, so that would also
-    consume a nap at the same instant) and no PublishWindowDone is emitted
-    (that is a desktop dismissal and would trigger wake-dismissal hooks).
-    """
+
+def _restore_wake(state: DaemonState, wake: DaemonState) -> DaemonState:
+    """Restore only wake fields, keeping live history, status and enabled latch."""
+    if wake.active is not None:
+        state = replace(
+            state, active=wake.active, active_kind=wake.active_kind, mode=wake.mode,
+            ring_started=wake.ring_started, snooze_until=wake.snooze_until, snoozes=wake.snoozes,
+            deadline=wake.deadline, phase=wake.phase, manual_snoozes=wake.manual_snoozes,
+            accepted_control_at=wake.accepted_control_at,
+            wake_controls_through=wake.wake_controls_through, session=wake.session, ring=wake.ring,
+        )
+    if wake.pending is not None:
+        if state.pending_kind == "nap":
+            state = replace(state, extra_nap_at=state.pending)
+        state = replace(state, pending=wake.pending, pending_kind=wake.pending_kind,
+                        pending_deadline=wake.pending_deadline,
+                        pending_manual_snoozes=wake.pending_manual_snoozes)
+    return replace(state, suspended_wake=None)
+
+
+def _nap_precedes_wake(
+    state: DaemonState, wake: DaemonState, now: datetime, inputs: Inputs, settings: Settings,
+) -> bool:
+    if state.active_kind == "nap":
+        return True
+    if wake.active is not None or wake.pending is None:
+        return False  # Resume a wake already in progress; a future nap never blocks recovery.
+    candidates = [state.extra_nap_at]
+    if state.pending_kind == "nap":
+        candidates.append(state.pending)
+    if inputs.ha_ok and inputs.nap_known:
+        candidates.append(inputs.nap_at)
+    return any(
+        instant is not None and _after(wake.pending, instant) and not state.is_done(instant)
+        and not _cancelled(instant, "nap", inputs)
+        and now.astimezone(UTC) - instant.astimezone(UTC) <= settings.stale_limit
+        for instant in candidates
+    )
+
+
+def _recoverable_final(
+    wake: DaemonState, now: datetime, inputs: Inputs, settings: Settings,
+) -> bool:
+    """A suspended window's final can reclaim the player within its recovery bound."""
+    deadline = _wake_final_at(wake, inputs, settings)
+    return deadline is not None and (
+        timedelta(0) <= now.astimezone(UTC) - deadline.astimezone(UTC) <= settings.stale_limit
+    )
+
+
+def _wake_final_at(wake: DaemonState, inputs: Inputs, settings: Settings) -> datetime | None:
+    deadline = wake.deadline if wake.active is not None else wake.pending_deadline
+    if deadline is None:
+        return None
+    count = wake.manual_snoozes if wake.active is not None else wake.pending_manual_snoozes
+    if count is not None:
+        return deadline
+    if (wake.active is not None and inputs.ha_ok and inputs.manual_snoozes is None
+            and inputs.deadline_known and inputs.deadline_at is not None
+            and to_nyc(inputs.deadline_at).date() == to_nyc(deadline).date()
+            and _le(inputs.deadline_at, deadline)):
+        deadline = inputs.deadline_at
+    return _minus(deadline, (settings.window or WindowSettings()).deadline_lead)
+
+
+def _explicit_wake_cancel(instant: datetime, inputs: Inputs) -> str | None:
+    if not inputs.ha_ok:
+        return None
+    if inputs.enabled is False:
+        return "master_off"
+    if _same_instant(instant, inputs.skipped_at):
+        return "skip"
+    if inputs.wake_known and inputs.wake_at is None:
+        return "schedule_cleared"
+    return None
+
+
+def _record_suspended_controls(wake: DaemonState, now: datetime, inputs: Inputs) -> DaemonState:
+    # Controls seen while the wake can't own the player must not replay later.
+    # Use their actual timestamps (and tick time for an offline interruption).
+    stamps = [now]
+    if wake.wake_controls_through is not None:
+        stamps.append(wake.wake_controls_through)
+    if inputs.ha_ok:
+        stamps.extend(t for t in (inputs.stop_pressed_at, inputs.snooze_pressed_at) if t is not None)
+    return replace(wake, wake_controls_through=max(stamps, key=_key))
+
+
+def _suppress_wakes(
+    state: DaemonState, now: datetime, inputs: Inputs, *, discard: bool,
+) -> tuple[DaemonState, list[Action]]:
+    """Silence wakes without spending nap dedupe or emitting a dismissal."""
     actions: list[Action] = []
-    # Drop the commute cap and any queued completion from the old wake.
-    state = replace(state, prep_threshold=None, window_done_pending=None)
+    wake = state.suspended_wake
+    live_wake = _wake_snapshot(state)
+    if live_wake is not None:
+        wake = _restore_wake(wake, live_wake) if wake is not None else live_wake
     if state.active is not None and state.active_kind != "nap":
         if state.mode == "ringing":
             actions.append(StopRing("travel"))
-        if state.mode != "idle":
-            actions.append(PublishState("idle"))
-        session = state.session or _session(state, state.active, "wake")
-        state = _record_terminal(state, _terminal(session, now, "travel_suppressed"))
         state = replace(_idle(state), session=None, ring=None)
     if state.pending is not None and state.pending_kind != "nap":
-        state = replace(state, pending=None, pending_kind="", pending_deadline=None,
-                        pending_manual_snoozes=None)
-    return state, actions
+        state = _drop_pending(state)
+
+    ended_active = False
+    if wake is not None and wake.active is not None:
+        reason = _explicit_wake_cancel(wake.active, inputs)
+        if discard or reason is not None:
+            session = wake.session or _session(wake, wake.active, "wake")
+            state = _record_terminal(state, _terminal(session, now, reason or "travel_suppressed"))
+            wake = replace(_idle(wake), session=None, ring=None)
+            ended_active = True
+    if wake is not None and wake.pending is not None:
+        reason = _explicit_wake_cancel(wake.pending, inputs)
+        if reason is not None:
+            # Record the explicit control without marking a shared wake/nap instant done.
+            if not ended_active:
+                session = SessionStatus(uuid4().hex, wake.pending, "wake",
+                                        "window" if wake.pending_deadline else "legacy",
+                                        wake.pending_deadline)
+                state = _record_terminal(state, _terminal(session, now, reason))
+            wake = _drop_pending(wake)
+    if wake is not None and wake.active is not None and not discard:
+        wake = _record_suspended_controls(wake, now, inputs)
+    return replace(state, prep_threshold=None,
+                   window_done_pending=None if discard else state.window_done_pending,
+                   suspended_wake=None if discard or wake is None else _wake_snapshot(wake)), actions
 
 
 def _dispatch_wake_dismissed_hook(command: str) -> None:
@@ -1624,44 +1825,88 @@ class AlarmDaemon:
             self.activity_monitor.tick()
         before = self.state
         travel = self._read_travel()
-        # A poll that straddled a transition could have read pre-rearm HA data.
-        blocked = (travel is None or travel.zone is not None or travel.rearm_pending
-                   or travel != travel_before_poll)
-        generation_changed = travel is not None and travel.generation != before.travel_generation
+        travel_mode = _travel_mode(travel, travel_before_poll)
+        # Either read can positively invalidate a cached wake; only two stable
+        # home reads can authorize recovery or admit new HA wakes.
+        wake = before.suspended_wake
+        generation = wake.travel_generation if wake is not None else before.travel_generation
+        discard = any(
+            seen is not None and (seen.zone is not None or seen.rearm_pending
+                                  or seen.generation != generation)
+            for seen in (travel_before_poll, travel)
+        )
+        blocked = travel_mode != "home"
+        master_off = inputs.ha_ok and inputs.enabled is False
+        discard = discard or (master_off and (blocked or wake is not None))
+        control_inputs = inputs
+        control_before = wake or before
         travel_actions: list[Action] = []
-        if blocked or generation_changed:
+        # An active nap or an earlier nap may use the shared player, but
+        # cannot hold off a recoverable final wake. Later naps never gate it.
+        wake_instant = (wake.active or wake.pending) if wake is not None else None
+        recover_final = wake is not None and wake_instant is not None and (
+            _explicit_wake_cancel(wake_instant, inputs) is None
+            and (wake.active is not None or (
+                not before.is_done(wake_instant)
+                and not _cancelled(wake_instant, "wake", inputs, preserve_rollover=True)
+            ))
+            and _recoverable_final(wake, now, inputs, self.settings)
+        )
+        defer_wake = wake is not None and not discard and not recover_final and (
+            _nap_precedes_wake(before, wake, now, inputs, self.settings)
+        )
+        if blocked or discard or defer_wake:
             if before.active_kind != "nap":
-                # A cached/resumed wake must not be restored or re-started.
                 self._restoring_window = False
                 self._resume_audio = False
                 self._handled_pending = None
-            self.state, travel_actions = _suppress_wakes(self.state, now)
-            self._window_done_pending = None
-        if travel is not None and generation_changed:
+            self.state, travel_actions = _suppress_wakes(self.state, now, inputs, discard=discard)
+            if discard:
+                self._window_done_pending = None
+        elif wake is not None:
+            if recover_final and before.active_kind == "nap" and before.active is not None:
+                if before.mode == "ringing":
+                    travel_actions.append(StopRing("wake_final"))
+                nap_session = before.session or _session(before, before.active, "nap")
+                self.state = _record_terminal(_idle(before), _terminal(nap_session, now, "wake_final"))
+                self.state = replace(self.state, session=None, ring=None)
+                self._resume_audio = False
+                self._restoring_window = False
+                if wake.active is not None:
+                    wake = _record_suspended_controls(wake, now, inputs)
+            self.state = _restore_wake(self.state, wake)
+            if wake.active is not None:
+                self._wake_cleanup = "blocked"
+                self._resume_audio = wake.mode == "ringing" and self._audio_healthy
+                self._restoring_window = bool(wake.phase and wake.mode == "ringing")
+        self.state = replace(self.state, travel_mode=travel_mode)
+        if travel is not None:
             self.state = replace(self.state, travel_generation=travel.generation)
-        if blocked:
+        if blocked or defer_wake:
             inputs = _mask_wake_inputs(inputs)
+        scheduled_before = self.state
         if self._restoring_window:
             # A cached ring is not currently audible. Apply missed-final bounds,
             # unlike a live ring which must continue indefinitely in final phase.
-            deadline = self.state.deadline
-            if (self.state.manual_snoozes is None and inputs.manual_snoozes is None
-                    and inputs.ha_ok and inputs.deadline_known
-                    and inputs.deadline_at is not None and deadline is not None
-                    and to_nyc(inputs.deadline_at).date() == to_nyc(deadline).date()):
-                deadline = min(deadline, inputs.deadline_at, key=lambda d: d.astimezone(UTC))
-            if deadline is not None:
-                final_at = (deadline if self.state.manual_snoozes is not None else
-                            _minus(deadline, (self.settings.window or WindowSettings()).deadline_lead))
+            final_at = _wake_final_at(self.state, inputs, self.settings)
+            if final_at is not None:
                 expired = now.astimezone(UTC) - final_at.astimezone(UTC) > self.settings.stale_limit
                 if _le(final_at, now) and (self._resume_audio or expired):
                     self.state = replace(self.state, mode="snoozed", phase="window", snooze_until=now)
             self._restoring_window = False
-        self.state, actions = step(self.state, now, inputs, self.settings)
+        self.state, actions = step(
+            self.state, now, inputs, self.settings,
+            recovered_final=wake_instant if recover_final and not blocked and not discard else None,
+        )
         actions = [*travel_actions, *actions]
-        if (self._resume_audio and _same_instant(before.active, self.state.active)
-                and before.mode == self.state.mode == "ringing" and before.ring is not None):
-            self.state = replace(self.state, ring=before.ring, ring_started=before.ring_started)
+        if (self._resume_audio and _same_instant(scheduled_before.active, self.state.active)
+                and scheduled_before.active_kind == self.state.active_kind
+                and scheduled_before.mode == self.state.mode == "ringing"
+                and scheduled_before.ring is not None):
+            # Final recovery may emit StartRing only to restart the player.
+            # A real re-ring starts from snoozed and never takes this branch.
+            self.state = replace(self.state, ring=scheduled_before.ring,
+                                 ring_started=scheduled_before.ring_started)
         # Persist before playback so a restart can resume the same bounded
         # ring/snooze window rather than consume or extend it.
         if self._resume_audio:
@@ -1677,7 +1922,7 @@ class AlarmDaemon:
             self.cache.save(self.state)
         before_audio = self.state
         for action in actions:
-            if isinstance(action, StartRing) and not _same_instant(before.active, action.instant):
+            if isinstance(action, StartRing) and not _same_instant(scheduled_before.active, action.instant):
                 # A replacement can start in the same poll that ended the old alarm.
                 self._wake_cleanup = "unknown"
             self._apply(action)
@@ -1690,9 +1935,11 @@ class AlarmDaemon:
                 # Use only the new desktop dismissal action, never the persisted HA retry.
                 _dispatch_wake_dismissed_hook(self.wake_dismissed_command)
             self._wake_cleanup = "unknown"
-        if self.retire_manual is not None and not blocked and not generation_changed:
+        if self.retire_manual is not None:
             try:
-                self.retire_manual(inputs, before, self.state, now)
+                # Scheduling inputs can be masked, but explicit HA controls
+                # (especially master-off) still apply to durable intent.
+                self.retire_manual(control_inputs, control_before, self.state, now)
             except Exception:
                 # Bookkeeping must never interrupt audio stop/restore guarantees.
                 logger.exception("alarm daemon: manual wake retirement failed")
@@ -1709,6 +1956,7 @@ class AlarmDaemon:
                 self._stop_audio()
         if (
             inputs.ha_ok
+            and not blocked
             and self._window_done_pending is not None
             and self._safe_callback(
                 "publish_window_done", self.publish_window_done, self._window_done_pending
@@ -1874,6 +2122,7 @@ def status_snapshot(state: DaemonState, now: datetime) -> dict[str, Any]:
     """Small HA REST state payload. Never used as scheduling authority."""
     return {"state": state.mode, "attributes": {
         "schema": 1, "revision": state.revision, "observed_at": format_utc(now),
+        "travel_mode": state.travel_mode,
         "session": _status_record(state.session), "ring": _status_record(state.ring),
         "audio_failed": state.audio_failed,
         "snooze_until": format_utc(state.snooze_until) if state.snooze_until else None,
