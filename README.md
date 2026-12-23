@@ -52,7 +52,7 @@ commutecompass-skill travel clear
 
 For the standalone CLI, use `commutecompass --config /path/to/config.toml travel …`. The override persists across restarts until you clear it. It does not change the host clock, calendar events or home timezone.
 
-Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Without route or preparation estimates the timeline can be partial; unknown time is not a promise of free time. NYC weather, commute reminders and automatic wake planning pause while away. Cached clients can show the prior schedule until their next successful refresh or its expiry (up to three minutes).
+Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Each appointment blocks only its scheduled start to end, with no preparation or commute buffer. When all calendars are current and complete, gaps count as usable time for recommendations, including after the last appointment or on an empty day. NYC weather, commute reminders and automatic wake planning pause while away. Cached clients can show the prior schedule until their next successful refresh or its expiry (up to three minutes).
 
 Naps remain separate. For a relative nap, use `alarm nap 30`; `alarm nap --until HH:MM` still uses New York time. The [Home Assistant travel integration](docs/alarm-ha-contract.md#status-wire-format-and-consumer-rules) requires updated automations and fresh daemon status. Without them, Home Assistant can still send critical fallback notifications, start wake lighting, or shorten or reject naps based on the old prep time.
 

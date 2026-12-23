@@ -22,15 +22,16 @@ from urllib.parse import quote
 import httpx
 
 from commutecompass.config import CalendarSpec, Config, load_config
+from commutecompass.models import Event as CalendarEvent
 from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
-from .calendar import observe_calendar
-from .evidence import AlarmEvidence
+from .calendar import Timing, commitment_id, observe_calendar
+from .evidence import TTL, AlarmEvidence, as_utc
 from .ha import observe_alarm
 from .http import TodayServer
 from .planning import observe_planning, observe_timing
-from .projection import SourceObservation, WakingDay, waking_day
+from .projection import Commitment, SourceObservation, WakingDay, waking_day
 from .schema import document_validator
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, validate_sleep_goal_minutes
 from .snapshot import SnapshotContext, SnapshotStore
@@ -100,8 +101,9 @@ def collect(
     """Read current sources once, without initializing or mutating them.
 
     With a travel ``context``, only calendars are read: no HA, venues,
-    planning snapshot or prep lookahead, so timing stays unknown and coverage
-    partial. A pending home rearm also skips HA alarm evidence.
+    planning snapshot or prep lookahead; each calendar attests a zero prep
+    lead and uses event bounds as timing. A pending home rearm also skips HA
+    alarm evidence.
     """
     calendars = [cal for cal in config.calendars if cal.enabled]
     ids = [cal.id for cal in calendars]
@@ -179,19 +181,35 @@ def _page_fetcher(
     return page
 
 
+def _travel_timing(observed: datetime) -> Callable[[CalendarEvent], Timing]:
+    """Event-bound timing while traveling: no departure/prep lead, not attendance."""
+    expires = observed + TTL
+
+    def timing(event: CalendarEvent) -> Timing:
+        start = as_utc(event.start)
+        return Timing(observed, expires, Commitment(
+            commitment_id(event), start, as_utc(event.end),
+            # Today v1 uses mode="remote" for known timing with leave_at=None;
+            # here it encodes the no-departure shape, not actual attendance.
+            mode="remote", prep_at=start, leave_at=None,
+        ))
+
+    return timing
+
+
 def _observe_calendars(
     client: httpx.Client, access: str, calendars: list[CalendarSpec], day: WakingDay,
 ) -> list[SourceObservation]:
     """Calendar-only evidence while traveling: no planning, venues or prep lookahead.
 
-    Without a prep-lead attestation the query stops at waking-day end and the
-    source never claims coverage, so v1 reports honest unknown timing and a
-    partial timeline instead of inventing usable intervals.
+    Attesting a zero prep lead keeps the query bounded to ``day`` while
+    allowing complete calendars to project gaps and trailing intervals from
+    event bounds (``prep_at == start_at``, ``leave_at is None``).
     """
     return [
         observe_calendar(
-            calendar, day, None, fetch_page=_page_fetcher(client, access, calendar),
-            plan=lambda _event: None, clock=_clock,
+            calendar, day, timedelta(), fetch_page=_page_fetcher(client, access, calendar),
+            plan=_travel_timing(as_utc(_clock())), clock=_clock,
         )
         for calendar in calendars
     ]

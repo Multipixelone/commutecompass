@@ -125,9 +125,13 @@ def _forecast(now: datetime) -> Any:
     }, now)
 
 
-def test_traveling_collects_calendar_only_portland_day_with_unknown_timing(
-    config: Config, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("calendar_fails", [False, True], ids=["complete", "failed-calendar"])
+def test_traveling_collects_calendar_only_portland_day_with_event_bounds(
+    config: Config, monkeypatch: pytest.MonkeyPatch, calendar_fails: bool,
 ) -> None:
+    second = CalendarSpec(id="synthetic-second-calendar", name="Second synthetic calendar")
+    config.calendars.append(second)
+    second_url = f"https://www.googleapis.com/calendar/v3/calendars/{second.id}/events"
     set_travel(config, _PORTLAND)
     context = today_service.travel_context(config)
     assert (context.timezone, context.traveling, context.rearm_pending) == (_PORTLAND, True, False)
@@ -156,10 +160,14 @@ def test_traveling_collects_calendar_only_portland_day_with_unknown_timing(
         calls.append((request.method, url))
         if request.method == "POST" and url == _TOKEN_URL:
             return httpx.Response(200, json={"access_token": "synthetic-access"})
-        if request.method == "GET" and url == _CALENDAR_URL:
+        if request.method == "GET" and url in {_CALENDAR_URL, second_url}:
             params = request.url.params
             windows.append((_at(params["timeMin"]), _at(params["timeMax"])))
-            return httpx.Response(200, json={"items": rows})
+            if url == _CALENDAR_URL:
+                return httpx.Response(200, json={"items": rows})
+            if calendar_fails:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"items": []})
         return httpx.Response(500)
 
     planning_reads: list[str] = []
@@ -180,9 +188,9 @@ def test_traveling_collects_calendar_only_portland_day_with_unknown_timing(
     # A configured prep lead must not widen the travel query.
     collected = today_service.collect(config, {_CAL.id: _LEAD}, context)
 
-    assert calls == [("POST", _TOKEN_URL), ("GET", _CALENDAR_URL)]  # No HA read.
+    assert calls == [("POST", _TOKEN_URL), ("GET", _CALENDAR_URL), ("GET", second_url)]  # No HA read.
     assert planning_reads == []
-    assert windows == [(_at(_PORTLAND_DAY[0]), _at(_PORTLAND_DAY[1]))]
+    assert windows == [(_at(_PORTLAND_DAY[0]), _at(_PORTLAND_DAY[1]))] * 2
     assert collected.alarm == AlarmEvidence()
 
     # The restricted worker handoff must accept the context tag unchanged.
@@ -202,17 +210,28 @@ def test_traveling_collects_calendar_only_portland_day_with_unknown_timing(
     assert document["timezone"] == _PORTLAND
     assert document["waking_day"] == {"start": _PORTLAND_DAY[0], "end": _PORTLAND_DAY[1]}
     timeline = document["timeline"]
-    assert timeline["availability"] == "partial"
-    assert timeline["usable_intervals"] == []
-    assert "trailing_interval" not in timeline
-    spans = [(item["label"], item["start_at"], item["end_at"]) for item in timeline["commitments"]]
-    assert spans == [
+    assert timeline["availability"] == ("partial" if calendar_fails else "available")
+    evening, call = timeline["commitments"]
+    assert [(item["label"], item["start_at"], item["end_at"]) for item in (evening, call)] == [
         ("Synthetic evening", "2026-03-08T07:30:00Z", "2026-03-08T09:30:00Z"),
         ("Synthetic early call", "2026-03-08T10:30:00Z", "2026-03-08T10:45:00Z"),
     ]
-    for item in timeline["commitments"]:
-        assert item["timing"] == "unknown"
-        assert item["prep_at"] is item["leave_at"] is None
+    for item in (evening, call):
+        assert item["timing"] == "known"
+        assert item["prep_at"] == item["start_at"]
+        assert item["leave_at"] is None
+    if calendar_fails:
+        # Valid events from one source do not prove the failed calendar was empty.
+        assert timeline["usable_intervals"] == []
+        assert "trailing_interval" not in timeline
+    else:
+        assert timeline["usable_intervals"] == [
+            {"start": _PORTLAND_DAY[0], "end": "2026-03-08T07:30:00Z", "before_id": evening["id"]},
+            {"start": "2026-03-08T09:30:00Z", "end": "2026-03-08T10:30:00Z", "before_id": call["id"]},
+        ]
+        assert timeline["trailing_interval"] == {
+            "start": "2026-03-08T10:45:00Z", "end": _PORTLAND_DAY[1], "boundary": "day_end",
+        }
     # NYC weather must not decorate a travel snapshot.
     for key in ("weather_advice", "return_weather_advice", "weather_conditions"):
         assert key not in document
@@ -228,6 +247,33 @@ def test_traveling_collects_calendar_only_portland_day_with_unknown_timing(
         _PORTLAND, handed_off.sources, weather_forecast=forecast, advice_forecast=forecast,
     ).body)
     assert "weather_conditions" in enriched
+
+
+def test_verified_empty_travel_calendar_has_a_whole_day_trailing_interval(
+    config: Config, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_travel(config, _PORTLAND)
+    context = today_service.travel_context(config)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        url = str(request.url.copy_with(query=None))
+        if request.method == "POST" and url == _TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "synthetic-access"})
+        if request.method == "GET" and url == _CALENDAR_URL:
+            return httpx.Response(200, json={"items": []})
+        pytest.fail(f"unexpected synthetic upstream request: {request.method} {url}")
+
+    monkeypatch.setattr(today_service, "_clock", lambda: _NOW)
+    monkeypatch.setattr(httpx, "Client", _client_for(upstream))
+    collected = today_service.collect(config, {}, context)
+    store = SnapshotStore(lambda: _NOW, validate_document=document_validator())
+    body = store.publish(context.timezone, collected.sources, context=context).body
+    timeline = json.loads(body)["timeline"]
+    assert timeline["availability"] == "available"
+    assert timeline["commitments"] == timeline["usable_intervals"] == []
+    assert timeline["trailing_interval"] == {
+        "start": _PORTLAND_DAY[0], "end": _PORTLAND_DAY[1], "boundary": "day_end",
+    }
 
 
 def test_pending_rearm_skips_alarm_reads_until_the_wake_is_republished(
@@ -380,8 +426,10 @@ def test_service_never_publishes_evidence_from_a_previous_travel_generation(
     assert third is not None
     document = json.loads(third)
     assert document["timezone"] == _PORTLAND
-    assert document["timeline"]["availability"] == "unavailable"
-    assert document["timeline"]["commitments"] == []
+    timeline = document["timeline"]
+    assert timeline["availability"] == "unavailable"
+    assert timeline["commitments"] == timeline["usable_intervals"] == []
+    assert "trailing_interval" not in timeline
     assert document["alarm"]["planned"]["state"] == "unknown"
     assert b"synthetic-home-shift" not in third
 

@@ -89,8 +89,11 @@ The service reads the local travel state (`commutecompass.travel.read_travel`)
 before each refresh, and every 2 seconds between refreshes. While traveling, Today v1 uses the travel
 zone for `timezone` and the local 04:00 waking day. It reads only calendars:
 there are no HA alarm reads, venue or planning lookups, prep-lead lookahead, or NYC
-weather. Commitments have `timing: "unknown"`. The timeline is `partial`, so there
-are no usable or trailing intervals. Planned alarms are also not read after a
+weather. Each commitment blocks exactly `[start_at, end_at)`. Travel mode uses
+v1’s no-departure timing shape (`mode: "remote"`, `prep_at == start_at`, no
+`leave_at` value) regardless of location. Complete calendars yield usable gaps
+and a trailing interval up to local 04:00 when time remains. A failed calendar
+still prevents publication of usable time. Planned alarms are also not read after a
 return home until the fresh wake is published (rearm pending).
 Before serving a cached snapshot, Today checks the current travel state with a
 bounded local read; it makes no upstream requests. If the state changed or is
