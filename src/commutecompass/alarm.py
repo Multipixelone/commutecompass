@@ -39,6 +39,7 @@ from commutecompass.alarm_contract import (
     validate_manual_snoozes,
 )
 from commutecompass.timeutil import NYC_TZ, logical_day_window, now_nyc, to_nyc
+from commutecompass.travel import TravelError, TravelState, mark_rearmed, read_travel
 
 if TYPE_CHECKING:
     from commutecompass.alarm_state import ManualWake
@@ -58,6 +59,21 @@ class AlarmError(Exception):
 
 class AlarmConfigError(AlarmError):
     """Alarm misconfigured (HA not set up, malformed script id, …)."""
+
+
+class AlarmTravelSuppressed(AlarmError):
+    """Publication withheld: traveling, or travel state unreadable (fail closed)."""
+
+
+def _travel_gate(config: Config) -> TravelState:
+    """Read the home generation, failing closed before wake computation."""
+    try:
+        state = read_travel(config)
+    except TravelError as exc:
+        raise AlarmTravelSuppressed("travel state unreadable; alarm publication withheld") from exc
+    if state.zone is not None:
+        raise AlarmTravelSuppressed("traveling; alarm publication withheld")
+    return state
 
 
 def _safe_plan_error(plan_error: str | None) -> str:
@@ -466,12 +482,14 @@ def _stored_result(result: WakeResult, manual: ManualWake | None) -> dict[str, o
     }
 
 
-def _retained(config: Config, now: datetime, manual: ManualWake | None) -> WakeResult | None:
+def _retained(
+    config: Config, now: datetime, manual: ManualWake | None, travel_generation: str,
+) -> WakeResult | None:
     from commutecompass.alarm_state import load_last_publish
 
     try:
         data = load_last_publish(config)
-        if not data:
+        if not data or data.get("travel_generation", "") != travel_generation:
             return None
         def stamp(key: str) -> datetime | None:
             value = data.get(key)
@@ -563,24 +581,29 @@ def _retained(config: Config, now: datetime, manual: ManualWake | None) -> WakeR
 def compute_wake(
     config: Config, now: datetime, plans_for_day: PlansProvider,
     manual: ManualWake | None = None,
+    *, travel_generation: str | None = "",
 ) -> WakeResult:
     """Compute, or retain the last future publication / next-day safety fallback.
 
     Failure never clears a valid future alarm. This function performs reads only;
     publication owns warnings and persistence of successful HA writes.
+    While rearm is pending, pass ``travel_generation=None`` to ignore prior wakes.
     """
     from commutecompass.alarm_state import elapsed_early_morning, load_last_publish
 
     elapsed_morning = None
     try:
         prior = load_last_publish(config)
-        if prior is not None:
+        if (travel_generation is not None and prior is not None
+                and prior.get("travel_generation", "") == travel_generation):
             elapsed_morning = elapsed_early_morning(prior, now)
     except (OSError, ValueError, TypeError, sqlite3.Error):
         logger.warning("Could not read elapsed wake history")
 
     def prefer_retained(warning: str, blockers: frozenset[str]) -> WakeResult | None:
-        retained = _retained(config, now, manual)
+        if travel_generation is None:
+            return None
+        retained = _retained(config, now, manual, travel_generation)
         if retained is None:
             return None
         retained_morning = retained._morning or retained.day
@@ -900,6 +923,56 @@ def publish_v1(
     )
 
 
+def _legacy_readback_matches(
+    config: Config, base_url: str, token: str, payload: Mapping[str, object],
+) -> bool:
+    """Corroborate a legacy publish against HA's authoritative UTC helpers.
+
+    HTTP success alone does not prove the script committed. Compare UTC
+    instants (epoch zero = cleared) and the exact paired manual policy.
+    """
+    from commutecompass.alarm_daemon import _helper_time, _manual_policy
+
+    def expected(key: str) -> datetime | None:
+        raw = payload.get(key, "")
+        if not isinstance(raw, str) or not raw:
+            return None
+        return datetime.fromisoformat(raw).astimezone(UTC)
+
+    def observed(entity: str) -> tuple[datetime | None, bool]:
+        if not entity:
+            return None, False
+        raw = fetch_entity_state(base_url, token, entity)
+        if raw is None:
+            return None, False
+        return _helper_time({entity: {"state": raw}}, entity)
+
+    alarm_cfg = config.alarm
+    wake = expected("wake_at")
+    checks = [(alarm_cfg.wake_utc_entity, wake),
+              (alarm_cfg.next_prep_utc_entity, expected("next_prep_at"))]
+    if "deadline_at" in payload:
+        checks.append((alarm_cfg.window.deadline_utc_entity, expected("deadline_at")))
+    for entity, want in checks:
+        got, known = observed(entity)
+        if not known or got != want:
+            logger.warning("alarm: legacy readback of %s not confirmed", entity or "<unset>")
+            return False
+
+    policy_entity = alarm_cfg.window.manual_policy_entity
+    raw_policy = fetch_entity_state(base_url, token, policy_entity) if policy_entity else None
+    count = payload.get("manual_snoozes", "")
+    if raw_policy is None:
+        ok = False
+    elif count == "":
+        ok = raw_policy == ""
+    else:
+        ok = _manual_policy(raw_policy, wake, expected("deadline_at")) == (count, True)
+    if not ok:
+        logger.warning("alarm: legacy readback of %s not confirmed", policy_entity or "<unset>")
+    return ok
+
+
 _WARNING_RETRY_SECONDS = 60
 _WARNING_MAX_ATTEMPTS = 3
 
@@ -992,8 +1065,10 @@ def publish(
     Returns ``(result, pushed)``.  ``pushed`` is False on dry-run or HA
     failure.  With ``schedule_contract = "v1"`` the wake is published only
     via :func:`publish_v1` (never the legacy script), and an unconfirmed
-    commit raises :class:`AlarmError` instead of returning False.  Raises :class:`AlarmConfigError` when HA is not configured (not
-    on dry-run) and :class:`AlarmError` when planning fails.
+    commit raises :class:`AlarmError` instead of returning False. Raises
+    :class:`AlarmConfigError` when HA is not configured (not on dry-run), and
+    :class:`AlarmTravelSuppressed` while traveling or if travel state is unreadable.
+    A successful fresh home publication can resume local wakes after travel.
 
     Set ``stdout_relay=False`` when stdout is not connected to a notification
     relay. Pure location warnings then do not consume a delivery attempt;
@@ -1002,6 +1077,8 @@ def publish(
     from commutecompass.ha_client import call_service
     from commutecompass.store import Store
 
+    # Read live travel state before any dry-run database copy or fallback.
+    travel = _travel_gate(config)
     _now = now or now_nyc()
     if not dry_run:
         base_url, token = require_ha(config)
@@ -1013,6 +1090,7 @@ def publish(
 
     scratch: TemporaryDirectory[str] | None = None
     state_config = config
+    prior_generation = None if travel.rearm_pending else travel.generation
     manual = None
     try:
         if dry_run:
@@ -1031,21 +1109,34 @@ def publish(
         provider = plans_for_day or _default_provider(
             state_config, planned or {}, store, discover=not dry_run, clock=now_nyc,
         )
-        result = compute_wake(state_config, _now, provider, manual)
+        result = compute_wake(state_config, _now, provider, manual,
+                              travel_generation=prior_generation)
     except Exception:  # noqa: BLE001 — setup errors require the same safe publication path
         def setup_failed(day: datetime) -> list[Plan]:
             raise AlarmError("Alarm provider setup failed")
-        result = compute_wake(state_config, _now, setup_failed, manual)
+        result = compute_wake(state_config, _now, setup_failed, manual,
+                              travel_generation=prior_generation)
     finally:
         if scratch is not None:
             scratch.cleanup()
 
-    if not dry_run:
+    if not dry_run and not travel.generation:
         result = _retain_live_on_upgrade(config, _now, result, manual)
+
+    def rearm() -> None:
+        if not travel.rearm_pending or result.source == "retained":
+            return
+        try:
+            mark_rearmed(config, travel.generation)
+        except TravelError as exc:
+            raise AlarmError("wake published but local alarm could not rearm") from exc
 
     def record_success() -> None:
         try:
-            save_last_publish(config, _stored_result(result, manual), observed_at=_now)
+            payload = _stored_result(result, manual)
+            if travel.generation:
+                payload["travel_generation"] = travel.generation
+            save_last_publish(config, payload, observed_at=_now)
             if result.manual_deadline_at is not None:
                 bind_manual(config, result.wake_at,
                             result.deadline_at or result.manual_deadline_at,
@@ -1106,11 +1197,17 @@ def publish(
     )
     if dry_run:
         return result, False
+    # Catch travel transitions during computation before any HA publication.
+    if _travel_gate(config).generation != travel.generation:
+        raise AlarmTravelSuppressed(
+            "travel state changed during computation; alarm publication withheld"
+        )
     if config.alarm.schedule_contract == "v1":
         try:
             schedule = build_schedule(result, config, issued_at=_now)
             publish_v1(config, schedule, result.next_event)
             record_success()
+            rearm()
             if store is not None:
                 store.record_job_success("alarm_publish", _now)
             return result, True
@@ -1119,10 +1216,14 @@ def publish(
     try:
         payload = build_payload(result, window=config.alarm.window.enabled or result.source == "manual")
         ok = call_service(base_url, token, domain, name, data=payload)
+        if ok and travel.rearm_pending and result.source != "retained":
+            # Rearm needs proof HA committed this fresh wake, not just HTTP 2xx.
+            ok = _legacy_readback_matches(config, base_url, token, payload)
         if not ok:
             logger.warning("alarm: publish to %s failed", config.alarm.publish_script)
         else:
             record_success()
+            rearm()
             if store is not None:
                 store.record_job_success("alarm_publish", _now)
         return result, ok

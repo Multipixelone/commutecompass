@@ -151,6 +151,8 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
 
 @contextmanager
 def _private_listener(path: Path, reader_gid: int | None) -> Iterator[socket.socket]:
+    if not hasattr(os, "O_PATH"):
+        raise OSError("Today requires Linux O_PATH support for secure socket setup")
     # Anchor all operations to the checked directory, even if it is renamed.
     # The owner is trusted; neither bind nor cleanup follows the socket entry.
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

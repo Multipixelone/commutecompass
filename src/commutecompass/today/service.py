@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,8 @@ from urllib.parse import quote
 
 import httpx
 
-from commutecompass.config import Config, load_config
+from commutecompass.config import CalendarSpec, Config, load_config
+from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
 from .calendar import observe_calendar
@@ -28,10 +30,10 @@ from .evidence import AlarmEvidence
 from .ha import observe_alarm
 from .http import TodayServer
 from .planning import observe_planning, observe_timing
-from .projection import SourceObservation, waking_day
+from .projection import SourceObservation, WakingDay, waking_day
 from .schema import document_validator
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, validate_sleep_goal_minutes
-from .snapshot import SnapshotStore
+from .snapshot import SnapshotContext, SnapshotStore
 from .upstream import calendar_token, request_json
 from .weather import WeatherPolicy, parse_weather_policy
 from .weather_fetch import WeatherRefresh, write_weather_response
@@ -39,6 +41,7 @@ from .weather_fetch import WeatherRefresh, write_weather_response
 ZONE = "America/New_York"
 COLLECT_TIMEOUT = 25.0
 REFRESH_INTERVAL = 30.0
+CONTEXT_POLL_INTERVAL = 2.0
 MAX_SOURCES = 32
 _MAX_RESULT = 2_000_000
 
@@ -47,10 +50,36 @@ _MAX_RESULT = 2_000_000
 class Collection:
     sources: tuple[SourceObservation, ...]
     alarm: AlarmEvidence
+    # The travel state this evidence was collected under. None only for
+    # injected/legacy results; it then matches the initial home state only.
+    context: SnapshotContext | None = None
+
+
+_LEGACY_CONTEXT = SnapshotContext(ZONE, "", traveling=False, rearm_pending=False)
 
 
 def _clock() -> datetime:
     return datetime.now(UTC)
+
+
+def travel_context(config: Config) -> SnapshotContext:
+    """Effective Today context; raises TravelError on invalid or unreadable state."""
+    state = read_travel(config)
+    return SnapshotContext(
+        state.zone if state.zone is not None else ZONE, state.generation,
+        traveling=state.zone is not None, rearm_pending=state.rearm_pending,
+    )
+
+
+def _context_or_none(config: Config) -> SnapshotContext | None:
+    try:
+        return travel_context(config)
+    except Exception:  # noqa: BLE001 - unknown mode fails closed without logging paths
+        return None
+
+
+def _missing(config: Config) -> tuple[SourceObservation, ...]:
+    return tuple(SourceObservation(cal.id, None, None) for cal in config.calendars if cal.enabled)
 
 
 def _collect_alarm(client: httpx.Client, config: Config) -> AlarmEvidence:
@@ -65,47 +94,47 @@ def _collect_alarm(client: httpx.Client, config: Config) -> AlarmEvidence:
         return AlarmEvidence()
 
 
-def collect(config: Config, leads: dict[str, timedelta]) -> Collection:
-    """Read current sources once, without initializing or mutating them."""
+def collect(
+    config: Config, leads: dict[str, timedelta], context: SnapshotContext | None = None,
+) -> Collection:
+    """Read current sources once, without initializing or mutating them.
+
+    With a travel ``context``, only calendars are read: no HA, venues,
+    planning snapshot or prep lookahead, so timing stays unknown and coverage
+    partial. A pending home rearm also skips HA alarm evidence.
+    """
     calendars = [cal for cal in config.calendars if cal.enabled]
     ids = [cal.id for cal in calendars]
     if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
         raise ValueError("invalid Today source configuration")
-    day = waking_day(_clock(), ZONE)
+    zone = context.timezone if context is not None else ZONE
+    traveling = context is not None and context.traveling
+    skip_alarm = context is not None and (context.traveling or context.rearm_pending)
+    day = waking_day(_clock(), zone)
     records: list[SourceObservation] = []
     with httpx.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
-        alarm = _collect_alarm(client, config)
+        alarm = AlarmEvidence() if skip_alarm else _collect_alarm(client, config)
         try:
             access = calendar_token(client, Path(config.paths.oauth_token_path)) if calendars else ""
         except Exception:  # noqa: BLE001 - failed authorization cannot attest an empty calendar
             access = ""
         try:
-            venues = VenueRegistry.load(Path(config.paths.venues_file)) if access else None
+            venues = (
+                VenueRegistry.load(Path(config.paths.venues_file))
+                if access and not traveling else None
+            )
         except Exception:  # noqa: BLE001 - calendar evidence can survive missing planning configuration
             venues = None
         if not access:
             records.extend(SourceObservation(cal.id, None, None) for cal in calendars)
+        elif traveling:
+            records.extend(_observe_calendars(client, access, calendars, day))
         else:
             with observe_planning(Path(config.paths.db_path), _clock) as planning:
                 for calendar in calendars:
-                    calendar_id = quote(calendar.id, safe="")
-                    url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
-
-                    def page(
-                        start: datetime, end: datetime, token: str | None, *, url: str = url,
-                    ) -> object:
-                        params: dict[str, str] = {
-                            "timeMin": start.isoformat(), "timeMax": end.isoformat(),
-                            "singleEvents": "true", "orderBy": "startTime", "showDeleted": "false",
-                            "maxResults": "100",
-                        }
-                        if token is not None:
-                            params["pageToken"] = token
-                        return request_json(client, "GET", url, params=params,
-                                            headers={"Authorization": f"Bearer {access}"})
-
                     records.append(observe_calendar(
-                        calendar, day, leads.get(calendar.id), fetch_page=page, clock=_clock,
+                        calendar, day, leads.get(calendar.id),
+                        fetch_page=_page_fetcher(client, access, calendar), clock=_clock,
                         plan=lambda event: observe_timing(event, config, venues, _clock,
                                                           planning=planning)
                         if venues is not None and planning is not None else None,
@@ -122,10 +151,50 @@ def collect(config: Config, leads: dict[str, timedelta]) -> Collection:
                             for item in source.commitments
                         ),
                     ) for source in records]
-    if waking_day(_clock(), ZONE) != day:
+    if waking_day(_clock(), zone) != day:
         # A new day needs a different query window; don't relabel previous reads.
-        return Collection(tuple(SourceObservation(cal.id, None, None) for cal in calendars), alarm)
-    return Collection(tuple(records), alarm)
+        return Collection(
+            tuple(SourceObservation(cal.id, None, None) for cal in calendars), alarm, context,
+        )
+    return Collection(tuple(records), alarm, context)
+
+
+def _page_fetcher(
+    client: httpx.Client, access: str, calendar: CalendarSpec,
+) -> Callable[[datetime, datetime, str | None], object]:
+    calendar_id = quote(calendar.id, safe="")
+    url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events"
+
+    def page(start: datetime, end: datetime, token: str | None) -> object:
+        params: dict[str, str] = {
+            "timeMin": start.isoformat(), "timeMax": end.isoformat(),
+            "singleEvents": "true", "orderBy": "startTime", "showDeleted": "false",
+            "maxResults": "100",
+        }
+        if token is not None:
+            params["pageToken"] = token
+        return request_json(client, "GET", url, params=params,
+                            headers={"Authorization": f"Bearer {access}"})
+
+    return page
+
+
+def _observe_calendars(
+    client: httpx.Client, access: str, calendars: list[CalendarSpec], day: WakingDay,
+) -> list[SourceObservation]:
+    """Calendar-only evidence while traveling: no planning, venues or prep lookahead.
+
+    Without a prep-lead attestation the query stops at waking-day end and the
+    source never claims coverage, so v1 reports honest unknown timing and a
+    partial timeline instead of inventing usable intervals.
+    """
+    return [
+        observe_calendar(
+            calendar, day, None, fetch_page=_page_fetcher(client, access, calendar),
+            plan=lambda _event: None, clock=_clock,
+        )
+        for calendar in calendars
+    ]
 
 
 class _EvidenceReader(pickle.Unpickler):
@@ -142,6 +211,7 @@ class _EvidenceReader(pickle.Unpickler):
             or module == "commutecompass.today.projection" and name in {
                 "Commitment", "SourceObservation", "WakingDay",
             }
+            or module == "commutecompass.today.snapshot" and name == "SnapshotContext"
         ):
             return super().find_class(module, name)
         raise ValueError("invalid Today collector type")
@@ -231,7 +301,7 @@ def _run(
 ) -> None:
     store = SnapshotStore(
         _clock, validate_document=document_validator(), sleep_goal_minutes=sleep_goal_minutes,
-        weather_policy=weather_policy,
+        weather_policy=weather_policy, read_context=lambda: _context_or_none(config),
     )
     stopping = Event()
 
@@ -241,35 +311,78 @@ def _run(
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     reader_gid = grp.getgrnam(args.reader_group).gr_gid if args.reader_group else None
-    missing = tuple(SourceObservation(cal.id, None, None) for cal in config.calendars if cal.enabled)
-    weather = None
+    missing = _missing(config)
+    weather: WeatherRefresh | None = None
+
+    def start_weather() -> None:
+        nonlocal weather
+        if weather_policy is None or weather is not None or stopping.is_set():
+            return
+        try:
+            candidate = WeatherRefresh(_worker_command("--weather-worker"))
+            candidate.start()
+        except Exception:  # noqa: BLE001 - independent optional worker startup
+            print("Today weather refresh unavailable", file=sys.stderr)
+        else:
+            weather = candidate
+
+    def stop_weather() -> None:
+        nonlocal weather
+        current, weather = weather, None
+        if current is not None:
+            current.close()
+
     with ExitStack() as resources:
         resources.enter_context(TodayServer(Path(args.socket_path), store, reader_gid=reader_gid))
-        if weather_policy is not None and not stopping.is_set():
-            try:
-                weather = WeatherRefresh(_worker_command("--weather-worker"))
-                weather.start()
-            except Exception:  # noqa: BLE001 - independent optional worker startup
-                print("Today weather refresh unavailable", file=sys.stderr)
-                weather = None
-            else:
-                resources.callback(weather.close)
+        resources.callback(stop_weather)
         while not stopping.is_set():
+            # Also discards a cached snapshot from another mode or generation.
+            context = store.current_context()
             try:
+                if context is None:
+                    raise ValueError("Today travel state unavailable")
+                # The fixed NYC forecast is meaningless while traveling.
+                if context.traveling:
+                    stop_weather()
+                else:
+                    start_weather()
                 result = _refresh(args, stopping)
                 if stopping.is_set():
                     break
                 if result is None:
                     # Reports coverage lost; never gives a fresh timestamp to prior evidence.
-                    result = Collection(missing, AlarmEvidence())
-                forecast, hourly = weather.forecasts() if weather is not None else (None, None)
+                    result = Collection(missing, AlarmEvidence(), context)
+                collected = result.context if result.context is not None else _LEGACY_CONTEXT
+                if collected != context:
+                    # Collected under another travel generation; publish only
+                    # the honest loss of coverage for the current one.
+                    result = Collection(missing, AlarmEvidence(), context)
+                    collected = context
+                forecast, hourly = (
+                    weather.forecasts() if weather is not None and not context.traveling
+                    else (None, None)
+                )
                 store.publish(
-                    ZONE, result.sources, alarm=result.alarm,
-                    weather_forecast=forecast, advice_forecast=hourly,
+                    context.timezone, result.sources, alarm=result.alarm,
+                    weather_forecast=forecast, advice_forecast=hourly, context=collected,
                 )
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
-            stopping.wait(REFRESH_INTERVAL)
+            _wait_for_refresh(store, context, stopping)
+
+
+def _wait_for_refresh(
+    store: SnapshotStore, context: SnapshotContext | None, stopping: Event,
+) -> None:
+    """Wait the refresh interval, refreshing early when the travel state changes."""
+    deadline = monotonic() + REFRESH_INTERVAL
+    while not stopping.is_set():
+        if store.current_context() != context:
+            return
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        stopping.wait(min(CONTEXT_POLL_INTERVAL, remaining))
 
 
 def main() -> int:
@@ -296,7 +409,9 @@ def main() -> int:
         if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
             raise ValueError("invalid Today source configuration")
         if args.worker:
-            payload = pickle.dumps(collect(config, leads))
+            # Tag evidence with the state it was collected under; the parent
+            # rejects it if the travel generation changed meanwhile.
+            payload = pickle.dumps(collect(config, leads, travel_context(config)))
             if len(payload) > _MAX_RESULT:
                 raise ValueError("Today collector result exceeds limit")
             sys.stdout.buffer.write(payload)

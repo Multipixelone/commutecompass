@@ -39,6 +39,23 @@ A self-hosted [Python](https://www.python.org/) service that pulls events from G
 - [`gtfs-refresh`](./src/commutecompass/cli.py) — download static subway GTFS and rebuild the realtime identity index
 - [`bot`](./src/commutecompass/cli.py) — Telegram bot mode (stub)
 
+## Travel mode
+
+Run these commands on the host that serves Today, as the service user and with the same config and state database. Group membership alone does not grant access to the private travel file. On NixOS with the skill wrapper installed:
+
+```sh
+commutecompass-skill travel set America/Los_Angeles
+commutecompass-skill travel status
+# Back home:
+commutecompass-skill travel clear
+```
+
+For the standalone CLI, use `commutecompass --config /path/to/config.toml travel …`. The override persists across restarts until you clear it. It does not change the host clock, calendar events or home timezone.
+
+Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Without route or preparation estimates the timeline can be partial; unknown time is not a promise of free time. NYC weather, commute reminders and automatic wake planning pause while away. Naps remain separate.
+
+**Check any existing phone and Home Assistant alarms yourself.** Pausing CommuteCompass does not recall alarms already copied to another device. After clearing travel mode, local wake playback stays paused until CommuteCompass publishes a fresh home schedule and reads matching values back from Home Assistant. A newly calculated fallback wake counts if the calendar is unavailable. Legacy installations must expose readable UTC wake and prep helpers, the applicable deadline helper, and the manual wake policy helper even for ordinary wakes. Missing or mismatched values leave local wakes paused. Run `commutecompass-skill alarm publish` to request one immediately if you use wake alarms.
+
 ## Configuration
 
 See [`examples/config.toml`](./examples/) and [`examples/env.example`](./examples/) for the full configuration schema. Architecture and implementation notes live in [`AGENTS.md`](./AGENTS.md).

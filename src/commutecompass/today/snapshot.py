@@ -30,16 +30,29 @@ def _body(document: dict[str, object]) -> bytes:
 
 
 @dataclass(frozen=True, slots=True)
+class SnapshotContext:
+    """Private travel metadata; never included in the v1 document."""
+
+    timezone: str
+    generation: str
+    traveling: bool
+    rearm_pending: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PublishedSnapshot:
     body: bytes
     observed_at: datetime
     expires_at: datetime
+    context: SnapshotContext | None = None
 
 
 class SnapshotStore:
-    """Publish validated projections and read them without contacting any source.
+    """Publish validated projections and read them without upstream calls.
 
     The injected clock must be fast, thread-safe and return an aware UTC time.
+    If configured, ``read_context`` is a bounded local read; None means the
+    current mode is unknown and no snapshot is safe to serve or publish.
     The trusted ``validate_document`` callable must raise on invalid v1 wire
     data; supply the pinned Draft 2020-12 schema validator with format checking.
     The projector enforces relationships separately, using typed instants.
@@ -49,13 +62,29 @@ class SnapshotStore:
         self, clock: Callable[[], datetime], *, validate_document: Callable[[dict[str, object]], None],
         sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
         weather_policy: WeatherPolicy | None = None,
+        read_context: Callable[[], SnapshotContext | None] | None = None,
     ) -> None:
         self._clock = clock
         self._validate_document = validate_document
         self._sleep_goal_minutes = sleep_goal_minutes
         self._weather_policy = weather_policy
+        self._read_context = read_context
         self._lock = Lock()
         self._current: PublishedSnapshot | None = None
+
+    def _sync_context(self) -> SnapshotContext | None:
+        # Called only with the store lock held.
+        if self._read_context is None:
+            return None
+        context = self._read_context()
+        if self._current is not None and self._current.context != context:
+            self._current = None
+        return context
+
+    def current_context(self) -> SnapshotContext | None:
+        """Read the authoritative context and discard any mismatched snapshot."""
+        with self._lock:
+            return self._sync_context()
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -66,9 +95,14 @@ class SnapshotStore:
     def publish(
         self, timezone: str, sources: Sequence[SourceObservation], *,
         alarm: AlarmEvidence | None = None, weather_forecast: Forecast | None = None,
-        advice_forecast: Forecast | None = None,
+        advice_forecast: Forecast | None = None, context: SnapshotContext | None = None,
     ) -> PublishedSnapshot:
         """Project, validate and atomically install; weather cannot block the base."""
+        if context is not None:
+            if timezone != context.timezone:
+                raise ValueError("Today snapshot timezone does not match its context")
+            if context.traveling or context.rearm_pending:
+                alarm = None
         observed_at = self._now()
         document = project_today(
             observed_at, timezone, sources, alarm=alarm, sleep_goal_minutes=self._sleep_goal_minutes,
@@ -83,7 +117,7 @@ class SnapshotStore:
         self._validate_document(json.loads(body))
         policy = self._weather_policy
         hourly = advice_forecast if advice_forecast is not None else weather_forecast
-        if policy is not None:
+        if policy is not None and (context is None or not context.traveling):
             timeline = document["timeline"]
             # Keep the core and earlier enrichment if a later sibling cannot
             # be added within the wire budget or fails validation.
@@ -113,8 +147,12 @@ class SnapshotStore:
                         body = enriched
                 except Exception:  # noqa: BLE001 - preserve base and earlier enrichments
                     _logger.warning("Today %s omitted from snapshot", name)
-        snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry))
+        snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry), context)
         with self._lock:
+            if self._read_context is not None:
+                current_context = self._sync_context()
+                if current_context is None or current_context != context:
+                    raise ValueError("Today snapshot context is obsolete")
             if not snapshot.observed_at <= self._now() < snapshot.expires_at:
                 raise ValueError("Today snapshot not current at publication")
             if self._current is not None and snapshot.observed_at <= self._current.observed_at:
@@ -127,6 +165,10 @@ class SnapshotStore:
     def read(self) -> PublishedSnapshot | None:
         """Return the fresh envelope; scope-specific expiry is encoded in its bytes."""
         with self._lock:
+            if self._current is not None:
+                # A change during collection must invalidate the cache now,
+                # without waiting for the next refresh or calling upstream.
+                self._sync_context()
             snapshot = self._current
         if snapshot is not None and snapshot.observed_at <= self._now() < snapshot.expires_at:
             return snapshot

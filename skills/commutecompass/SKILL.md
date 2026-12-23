@@ -1,6 +1,6 @@
 ---
 name: commutecompass
-description: Plan and adjust NYC commutes from chat, manage wake alarms anchored on a departure time, and inspect or change safe planner settings. Use for replies to location questions (including a code plus “remote” or “at …”), remembered venue rules, commute routes, Google Calendar refreshes, calendar travel/prep times, NYC transit alerts, wake/nap alarms, requests like "I need to leave at 9" or "wake me so I can leave by X", and planning settings such as prep buffers or quiet hours.
+description: Plan and adjust NYC commutes from chat, manage wake alarms anchored on a departure time, and inspect or change safe planner settings. Use for replies to location questions (including a code plus “remote” or “at …”), remembered venue rules, commute routes, Google Calendar refreshes, calendar travel/prep times, NYC transit alerts, wake/nap alarms, manual travel mode, requests like "I need to leave at 9" or "wake me so I can leave by X", and planning settings such as prep buffers or quiet hours.
 version: 0.1.0
 metadata:
   openclaw:
@@ -57,6 +57,9 @@ to stdout; relay that stdout back to the user.
 | "clear my manual departure alarm" | `scripts/alarm-wake.sh --clear` |
 | "skip my next wake/nap alarm" | `scripts/alarm-skip.sh` |
 | "enable wake alarms" / "disable wake alarms" | `scripts/alarm-on.sh` / `scripts/alarm-off.sh` |
+| "I'm traveling; pause my NYC commute and wake" | `scripts/travel-set.sh <IANA_ZONE>` |
+| "is travel mode on?" | `scripts/travel-status.sh [--json]` |
+| "I'm back home; resume NYC commutes" | `scripts/travel-clear.sh` |
 | "refresh my wake alarm" | `scripts/alarm-publish.sh [--dry-run]` |
 | Operator: run the desktop ringer (long-running; not chat) | `scripts/alarm-daemon.sh` |
 | "what's my prep buffer set to?" / "show me my config"                    | `scripts/config-show.sh`                          |
@@ -64,6 +67,21 @@ to stdout; relay that stdout back to the user.
 | "turn off quiet hours" / "remove that override"                          | `scripts/config-unset.sh <dotted.key>`            |
 | "reset all my config tweaks"                                             | `scripts/config-reset.sh --yes`                   |
 | "why didn't I get my morning ping?" / "show me the current state"        | `scripts/status.sh` (text) or `scripts/status.sh --json` |
+
+### Manual travel mode
+
+Use travel mode only on the owner's explicit request. Ask for a named IANA
+zone if it is unclear (for example, `Europe/London`); do not infer travel from
+HA location or pick a zone from an ambiguous abbreviation. Travel mode stays
+on until explicitly cleared. It pauses NYC planning and reminder jobs and
+home wake publishing; it does not change the NYC commute rules or stop GTFS
+maintenance. Automated jobs may exit without any output while away. Use
+`travel-status.sh` to explain a quiet job instead of reporting it as run.
+
+Travel mode does not cancel a phone alarm or an alarm already armed in Home
+Assistant. Ask the owner to check those separately. `travel-clear.sh` resumes
+NYC commute jobs without replaying overdue pings. The home ringer needs a fresh
+successful wake publish to rearm; don't report it as ready before that succeeds.
 
 ### Departure-anchored manual wake
 

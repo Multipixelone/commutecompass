@@ -83,6 +83,21 @@ Playback comes from the independently fresh checked advisory daemon status
 when it is already enabled; a heartbeat or ring mode alone is not proof.
 Phone remains unknown without independently attributable acknowledgement.
 
+### Travel mode
+
+The service reads the local travel state (`commutecompass.travel.read_travel`)
+before each refresh, and every 2 seconds between refreshes. While traveling, Today v1 uses the travel
+zone for `timezone` and the local 04:00 waking day. It reads only calendars:
+there are no HA alarm reads, venue or planning lookups, prep-lead lookahead, or NYC
+weather. Commitments have `timing: "unknown"`. The timeline is `partial`, so there
+are no usable or trailing intervals. Planned alarms are also not read after a
+return home until the fresh wake is published (rearm pending).
+Before serving a cached snapshot, Today checks the current travel state with a
+bounded local read; it makes no upstream requests. If the state changed or is
+unreadable or invalid, Today discards the cached snapshot and returns HTTP 503
+until a fresh snapshot can be published. Evidence from an older generation is
+never published.
+
 ## Sleep opportunity (display only)
 
 `[today] sleep_goal_minutes = 480` is the default preference, configurable as

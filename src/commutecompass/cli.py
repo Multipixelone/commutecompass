@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator
@@ -22,12 +23,14 @@ from commutecompass.joblock import (
     lock_path_for,
     planning_lock,
 )
+from commutecompass.travel import InvalidTravelZone, TravelError, read_travel
 
 if TYPE_CHECKING:
     from commutecompass.clarify_cli import RefreshStatus
     from commutecompass.config import Config
     from commutecompass.models import Route
     from commutecompass.store import Store
+    from commutecompass.travel import TravelState
 
 # Default config path
 _CONFIG_DEFAULT = "/etc/commutecompass/config.toml"
@@ -127,8 +130,7 @@ def cli(ctx: click.Context, config: Path) -> None:
     # spam the journal — and crucially don't leak the Google Maps API key
     # via httpx INFO lines that log full request URLs.
     # COMMUTECOMPASS_LOG_LEVEL=DEBUG widens both on demand.
-    import os as _os
-    _level_name = _os.environ.get("COMMUTECOMPASS_LOG_LEVEL", "INFO").upper()
+    _level_name = os.environ.get("COMMUTECOMPASS_LOG_LEVEL", "INFO").upper()
     _app_level = getattr(logging, _level_name, logging.INFO)
     logging.basicConfig(
         level=logging.WARNING,
@@ -327,6 +329,9 @@ def _clarification_refresh_status(status: RefreshStatus) -> None:
 
     if status is RefreshStatus.COMPLETE:
         return
+    if status is RefreshStatus.TRAVEL_PAUSED:
+        click.echo("Plan refresh paused while traveling. Run `travel clear` when back home.")
+        return
     if status is RefreshStatus.SAFETY_WAKE:
         message = (
             "Plans refreshed. Home Assistant accepted a safety schedule, but other unresolved "
@@ -384,6 +389,93 @@ def init_db(ctx: click.Context) -> None:
     click.echo(f"Database schema initialized at {db_path}")
 
 
+# ─────────── travel ───────────────────────────────────────────────────────────
+
+
+@contextmanager
+def _travel_errors() -> Iterator[None]:
+    try:
+        yield
+    except InvalidTravelZone as exc:
+        click.echo(f"Error: {exc}.", err=True)
+        sys.exit(EXIT_USAGE)
+    except (LockHeld, OSError, sqlite3.Error, TravelError) as exc:
+        click.echo(f"Travel: {exc}", err=True)
+        sys.exit(EXIT_TRANSIENT)
+
+
+def _travel_state(cfg: Config) -> TravelState:
+    with _travel_errors():
+        return read_travel(cfg)
+    raise AssertionError("travel error handler must exit")
+
+
+def _travel_paused(cfg: Config, *, manual: bool = False) -> bool:
+    state = _travel_state(cfg)
+    if state.zone is None:
+        return False
+    # Skill scripts explicitly opt in; systemd and cron must stay silent.
+    if manual or sys.stderr.isatty() or os.environ.get("COMMUTECOMPASS_INTERACTIVE") == "1":
+        click.echo(f"Paused while traveling ({state.zone}). Run `travel clear` when back home.")
+    return True
+
+
+@cli.group()
+def travel() -> None:
+    """Manually pause NYC commute and wake jobs while away."""
+
+
+@travel.command(name="set")
+@click.argument("zone", metavar="IANA_ZONE")
+@click.pass_context
+def travel_set(ctx: click.Context, zone: str) -> None:
+    """Stay in travel mode until explicitly cleared."""
+    from commutecompass.travel import set_travel
+
+    cfg = _load_config(ctx.obj["config_path"])
+    with _travel_errors():
+        state = set_travel(cfg, zone)
+    click.echo(f"Travel mode: away ({state.zone}). NYC commute and wake jobs are paused.")
+    click.echo("Already-armed phone or Home Assistant alarms are not canceled; check them separately.")
+
+
+@travel.command(name="status")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+@click.pass_context
+def travel_status(ctx: click.Context, as_json: bool) -> None:
+    """Show the currently selected travel mode."""
+    import json
+
+    cfg = _load_config(ctx.obj["config_path"])
+    state = _travel_state(cfg)
+    if as_json:
+        click.echo(json.dumps({
+            "zone": state.zone,
+            "generation": state.generation,
+            "rearm_pending": state.rearm_pending,
+            "changed_at": state.changed_at.isoformat() if state.changed_at else None,
+        }))
+    else:
+        click.echo(f"Travel mode: away ({state.zone})." if state.zone else "Travel mode: home.")
+        if state.rearm_pending:
+            click.echo("Home wake is waiting for a fresh successful publish.")
+
+
+@travel.command(name="clear")
+@click.pass_context
+def travel_clear(ctx: click.Context) -> None:
+    """Resume NYC jobs without replaying overdue pings."""
+    from commutecompass.travel import clear_travel
+
+    cfg = _load_config(ctx.obj["config_path"])
+    with _travel_errors():
+        state = clear_travel(cfg)
+    click.echo("Travel mode: home. NYC commute jobs are no longer paused.")
+    if state.rearm_pending:
+        click.echo("Home wake is waiting for a fresh successful `alarm publish`.")
+    click.echo("Already-armed phone or Home Assistant alarms are not canceled; check them separately.")
+
+
 # ─────────── morning ──────────────────────────────────────────────────────────
 
 
@@ -397,6 +489,8 @@ def morning(ctx: click.Context) -> None:
     from commutecompass.jobs.morning import run as morning_run
 
     with _planning(cfg, wait=True):
+        if _travel_paused(cfg):
+            return
         _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg))
 
 
@@ -413,6 +507,8 @@ def refresh(ctx: click.Context) -> None:
     cfg = _load_config(ctx.obj["config_path"])
     try:
         with _planning(cfg, wait=True):
+            if _travel_paused(cfg, manual=True):
+                return
             _run_with_job_lock(cfg, "morning", lambda: morning_run(cfg, silent=True))
     except RefreshCalendarError as exc:
         click.echo(f"refresh: {exc}", err=True)
@@ -433,6 +529,8 @@ def poll(ctx: click.Context) -> None:
     from commutecompass.jobs.poll import run as poll_run
 
     with _planning(cfg, wait=True):
+        if _travel_paused(cfg):
+            return
         _run_with_job_lock(cfg, "poll", lambda: poll_run(cfg))
 
     # Release the job lock and planner lease before attempting recovery. Normal
@@ -469,6 +567,8 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
     from commutecompass.jobs.tomorrow import run as tomorrow_run
 
     with nullcontext() if dry_run else _planning(cfg):
+        if _travel_paused(cfg, manual=dry_run):
+            return
         chosen = tomorrow_run(cfg, dry_run=dry_run)
     if chosen is None:
         click.echo("No plan-able commutes tomorrow — nothing pushed.")
@@ -529,6 +629,8 @@ def alarm_publish(ctx: click.Context, dry_run: bool) -> None:
     """Compute the next morning wake and publish it to HA."""
     cfg = _load_config(ctx.obj["config_path"])
     with nullcontext() if dry_run else _planning(cfg):
+        if _travel_paused(cfg, manual=dry_run):
+            return
         _alarm_publish_result(cfg, dry_run=dry_run, summary_to_stderr=True)
 
 
@@ -595,6 +697,8 @@ def alarm_wake(
                    "[--snoozes 0..12 [--allow-late]] OR --clear", err=True)
         sys.exit(EXIT_USAGE)
     with _planning(cfg):
+        if _travel_paused(cfg, manual=True):
+            return
         _alarm_wake_apply(cfg, leave, date_value, force, clear, snoozes, allow_late)
 
 

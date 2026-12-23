@@ -36,7 +36,7 @@ from commutecompass.alarm_daemon import (
     step,
     synthesize_tone,
 )
-from commutecompass.config import AlarmConfig, Config, HomeAssistantConfig
+from commutecompass.config import AlarmConfig, Config, HomeAssistantConfig, PathsConfig
 from commutecompass.timeutil import NYC_TZ
 
 T0 = datetime(2026, 10, 15, 7, 0, tzinfo=NYC_TZ)
@@ -529,6 +529,8 @@ def test_registered_signals_stop_cleanup_and_dismiss_only_active_alarm(
         home_assistant_token="tok",
         alarm=AlarmConfig(cache_path=str(tmp_path / "c.json"), sound="fake.wav",
                           stop_on_activity=False),
+        paths=PathsConfig(venues_file=str(tmp_path / "v.yaml"), db_path=str(tmp_path / "t.db"),
+                          oauth_token_path=str(tmp_path / "tok.json")),
     )
     daemon = build_daemon(cfg)
     monkeypatch.setattr(alarm_daemon, "build_daemon", lambda _config: daemon)

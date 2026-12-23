@@ -63,6 +63,7 @@ from commutecompass.alarm_contract import (
     validate_manual_snoozes,
 )
 from commutecompass.timeutil import logical_day_window, now_nyc, to_nyc
+from commutecompass.travel import TravelError, TravelState, read_travel
 
 if TYPE_CHECKING:
     from commutecompass.bedroom_lighting import BedroomLightingTransport
@@ -362,6 +363,8 @@ class DaemonState:
     manual_snoozes: int | None = None
     pending_manual_snoozes: int | None = None
     accepted_control_at: datetime | None = None
+    # Cached wakes are valid only in the home generation that observed them.
+    travel_generation: str = ""
 
     def is_done(self, instant: datetime) -> bool:
         return _key(instant) in self.done
@@ -502,12 +505,14 @@ class AlarmCache:
             ended_nap=_load_terminal(raw.get("ended_nap")),
             pending_deadline=parse_ha_datetime(raw.get("pending_deadline")),
             done=tuple(str(d) for d in done)[-_DONE_MAX:] if isinstance(done, list) else (),
+            travel_generation=str(raw.get("travel_generation") or ""),
         )
 
     def save(self, state: DaemonState) -> None:
         data = {
             "pending": state.pending.isoformat() if state.pending else None,
             "pending_kind": state.pending_kind,
+            "travel_generation": state.travel_generation,
             "done": list(state.done),
             "mode": state.mode,
             "enabled": state.enabled,
@@ -1486,6 +1491,46 @@ class ActivityMonitor:
             self._directory = None
 
 
+def _mask_wake_inputs(inputs: Inputs) -> Inputs:
+    """Hide all wake authority while travel suppresses wakes; naps pass through.
+
+    ``wake_known=False`` is "no knowledge", never an explicit clear, so manual
+    intent is not retired and no cancellation is inferred from it.
+    """
+    return replace(
+        inputs, wake_at=None, wake_known=False, deadline_at=None, deadline_known=False,
+        prep_threshold=None, prep_known=False, manual_snoozes=None, manual_policy_known=False,
+        next_alarm=inputs.next_alarm if inputs.kind == "nap" else None,
+        kind=inputs.kind if inputs.kind == "nap" else "",
+    )
+
+
+def _suppress_wakes(
+    state: DaemonState, now: datetime,
+) -> tuple[DaemonState, list[Action]]:
+    """Silence an active wake and drop a cached pending wake; never touch naps.
+
+    Nothing is marked done (``done`` is keyed by instant, so that would also
+    consume a nap at the same instant) and no PublishWindowDone is emitted
+    (that is a desktop dismissal and would trigger wake-dismissal hooks).
+    """
+    actions: list[Action] = []
+    # Drop the commute cap and any queued completion from the old wake.
+    state = replace(state, prep_threshold=None, window_done_pending=None)
+    if state.active is not None and state.active_kind != "nap":
+        if state.mode == "ringing":
+            actions.append(StopRing("travel"))
+        if state.mode != "idle":
+            actions.append(PublishState("idle"))
+        session = state.session or _session(state, state.active, "wake")
+        state = _record_terminal(state, _terminal(session, now, "travel_suppressed"))
+        state = replace(_idle(state), session=None, ring=None)
+    if state.pending is not None and state.pending_kind != "nap":
+        state = replace(state, pending=None, pending_kind="", pending_deadline=None,
+                        pending_manual_snoozes=None)
+    return state, actions
+
+
 def _dispatch_wake_dismissed_hook(command: str) -> None:
     """Send a best-effort local event without waiting on the desktop."""
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -1543,6 +1588,9 @@ class AlarmDaemon:
     _window_done_pending: datetime | None = None
     lighting: BedroomLightingTransport | None = None
     wake_dismissed_command: str | None = None
+    # Local authority, checked every tick independent of HA reachability.
+    read_travel_state: Callable[[], TravelState] = TravelState
+    _travel_logged: bool = field(default=False, init=False)
     # Process-local only: neither cached ringing nor cached snooze proves cleanup.
     _wake_cleanup: Literal["unknown", "pending", "clean", "blocked"] = field(
         default="unknown", init=False,
@@ -1563,6 +1611,7 @@ class AlarmDaemon:
     def run_once(self) -> float:
         """One poll; returns seconds to sleep before the next."""
         now = self.clock()
+        travel_before_poll = self._read_travel()
         try:
             inputs = self.reader()
         except Exception as exc:  # noqa: BLE001 — cached alarms survive reader failures
@@ -1574,6 +1623,24 @@ class AlarmDaemon:
         if self.activity_monitor is not None:
             self.activity_monitor.tick()
         before = self.state
+        travel = self._read_travel()
+        # A poll that straddled a transition could have read pre-rearm HA data.
+        blocked = (travel is None or travel.zone is not None or travel.rearm_pending
+                   or travel != travel_before_poll)
+        generation_changed = travel is not None and travel.generation != before.travel_generation
+        travel_actions: list[Action] = []
+        if blocked or generation_changed:
+            if before.active_kind != "nap":
+                # A cached/resumed wake must not be restored or re-started.
+                self._restoring_window = False
+                self._resume_audio = False
+                self._handled_pending = None
+            self.state, travel_actions = _suppress_wakes(self.state, now)
+            self._window_done_pending = None
+        if travel is not None and generation_changed:
+            self.state = replace(self.state, travel_generation=travel.generation)
+        if blocked:
+            inputs = _mask_wake_inputs(inputs)
         if self._restoring_window:
             # A cached ring is not currently audible. Apply missed-final bounds,
             # unlike a live ring which must continue indefinitely in final phase.
@@ -1591,6 +1658,7 @@ class AlarmDaemon:
                     self.state = replace(self.state, mode="snoozed", phase="window", snooze_until=now)
             self._restoring_window = False
         self.state, actions = step(self.state, now, inputs, self.settings)
+        actions = [*travel_actions, *actions]
         if (self._resume_audio and _same_instant(before.active, self.state.active)
                 and before.mode == self.state.mode == "ringing" and before.ring is not None):
             self.state = replace(self.state, ring=before.ring, ring_started=before.ring_started)
@@ -1622,7 +1690,7 @@ class AlarmDaemon:
                 # Use only the new desktop dismissal action, never the persisted HA retry.
                 _dispatch_wake_dismissed_hook(self.wake_dismissed_command)
             self._wake_cleanup = "unknown"
-        if self.retire_manual is not None:
+        if self.retire_manual is not None and not blocked and not generation_changed:
             try:
                 self.retire_manual(inputs, before, self.state, now)
             except Exception:
@@ -1683,6 +1751,18 @@ class AlarmDaemon:
             except Exception as exc:  # noqa: BLE001 — advisory export must never gate controls
                 logger.warning("alarm daemon: publish_status failed: %s", type(exc).__name__)
         return RINGING_POLL_SECONDS if self.state.mode != "idle" else self.poll_seconds
+
+    def _read_travel(self) -> TravelState | None:
+        """Fail closed: unreadable travel state suppresses wakes for this tick."""
+        try:
+            travel = self.read_travel_state()
+        except TravelError:
+            if not self._travel_logged:
+                logger.warning("alarm daemon: unreadable travel state; suppressing wakes")
+            self._travel_logged = True
+            return None
+        self._travel_logged = False
+        return travel
 
     def _apply(self, action: Action) -> None:
         if isinstance(action, StartRing):
@@ -1917,6 +1997,7 @@ def build_daemon(config: Config) -> AlarmDaemon:
         wake_hook = ""
 
     return AlarmDaemon(
+        read_travel_state=lambda: read_travel(config),
         reader=HAReader(base_url, token, cfg, lighting.observe if lighting is not None else None).read,
         wake_dismissed_command=wake_hook or None,
         lighting=lighting,

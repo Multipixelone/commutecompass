@@ -14,6 +14,7 @@ from commutecompass.calendar_client import CalendarClient
 from commutecompass.joblock import LockHeld, clarification_lock, planning_lock
 from commutecompass.models import Plan
 from commutecompass.timeutil import logical_day_bounds_nyc
+from commutecompass.travel import read_travel
 
 if TYPE_CHECKING:
     from commutecompass.config import Config
@@ -32,6 +33,7 @@ class RefreshStatus(Enum):
     PENDING = auto()
     WAKE_PENDING = auto()
     SAFETY_WAKE = auto()
+    TRAVEL_PAUSED = auto()
 
 
 def revalidate(config: Config, event: Event, now: datetime) -> Event:
@@ -102,6 +104,8 @@ def recover_locked(
             pending = clarification.pending(store)
             if pending is None:
                 return RefreshStatus.COMPLETE
+            if read_travel(config).zone is not None:
+                return RefreshStatus.TRAVEL_PAUSED
             generation, selectors = pending
             result = _reconcile(config, store, now, selectors, stdout_relay=stdout_relay)
             if result in (RefreshStatus.COMPLETE, RefreshStatus.SAFETY_WAKE):

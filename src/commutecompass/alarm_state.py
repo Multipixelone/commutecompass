@@ -112,7 +112,12 @@ def save_last_publish(
         if row is not None and row[0] is not None:
             try:
                 old = json.loads(row[0])
-                elapsed = elapsed_early_morning(old, observed_at) if isinstance(old, dict) else None
+                elapsed = (
+                    elapsed_early_morning(old, observed_at)
+                    if isinstance(old, dict)
+                    and old.get("travel_generation", "") == payload.get("travel_generation", "")
+                    else None
+                )
             except ValueError:
                 elapsed = None
             if elapsed is not None:
