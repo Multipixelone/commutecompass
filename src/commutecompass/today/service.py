@@ -146,7 +146,7 @@ def collect(
                         source, covered_day=None, commitments=tuple(
                             replace(
                                 item, mode="unknown", prep_at=None, leave_at=None,
-                                return_confirmed=False,
+                                journey_end_at=None, return_confirmed=False,
                             )
                             for item in source.commitments
                         ),
@@ -299,9 +299,11 @@ def _run(
     args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int,
     weather_policy: WeatherPolicy | None = None,
 ) -> None:
+    revision_state = getattr(args, "revision_state", None)
     store = SnapshotStore(
         _clock, validate_document=document_validator(), sleep_goal_minutes=sleep_goal_minutes,
         weather_policy=weather_policy, read_context=lambda: _context_or_none(config),
+        revision_state_path=Path(revision_state) if revision_state is not None else None,
     )
     stopping = Event()
 
@@ -390,6 +392,7 @@ def main() -> int:
     parser.add_argument("--config", default="/etc/commutecompass/config.toml")
     parser.add_argument("--socket-path", default="/run/commutecompass/today.sock")
     parser.add_argument("--reader-group")
+    parser.add_argument("--revision-state", default=None)
     workers = parser.add_mutually_exclusive_group()
     workers.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     workers.add_argument("--weather-worker", action="store_true", help=argparse.SUPPRESS)

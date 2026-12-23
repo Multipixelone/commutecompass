@@ -41,11 +41,15 @@ class Timing:
     commitment: Commitment
 
 
+def _occurrence_id(calendar_id: str, item_id: str) -> str:
+    identity = json.dumps([calendar_id, item_id], separators=(",", ":")).encode("utf-8")
+    return sha256(identity).hexdigest()
+
+
 def commitment_id(event: Event) -> str:
     # Google's expanded instance ID identifies the occurrence independently
     # of its current title and times. Include the calendar namespace.
-    identity = json.dumps([event.calendar_id, event.id], separators=(",", ":")).encode("utf-8")
-    return sha256(identity).hexdigest()
+    return _occurrence_id(event.calendar_id, event.id)
 
 
 def query_end(day: WakingDay, max_prep_lead: timedelta | None) -> datetime:
@@ -137,6 +141,7 @@ def observe_calendar(
         ceiling += timedelta(seconds=1)
     complete = max_prep_lead is not None
     events: dict[str, tuple[Event, str | None, bool]] = {}
+    cancelled: set[str] = set()
     conflicted: set[str] = set()
     observed_ids: Counter[str] = Counter()
     next_token: str | None = None
@@ -170,7 +175,16 @@ def observe_calendar(
             except (AttributeError, TypeError, ValueError, OverflowError):
                 complete = False
                 continue
-            if event is None or as_utc(event.end) <= day.start or as_utc(event.start) >= horizon:
+            if event is None:
+                if (
+                    isinstance(item, dict)
+                    and item.get("status") == "cancelled"
+                    and isinstance(item_id := item.get("id"), str)
+                    and item_id.strip()
+                ):
+                    cancelled.add(_occurrence_id(calendar.id, item_id))
+                continue
+            if as_utc(event.end) <= day.start or as_utc(event.start) >= horizon:
                 continue
             if event.id in events or event.id in conflicted:
                 complete = False
@@ -220,6 +234,9 @@ def observe_calendar(
                 commitments.append(replace(
                     item, label=label, start_at=as_utc(item.start_at), end_at=as_utc(item.end_at),
                     prep_at=prep, leave_at=as_utc(item.leave_at) if item.leave_at is not None else None,
+                    journey_end_at=(
+                        as_utc(item.journey_end_at) if item.journey_end_at is not None else None
+                    ),
                     return_confirmed=(
                         confirmed and observed_ids[event.id] == 1
                         and item.occurrence_id == commitment_id(event)
@@ -235,4 +252,5 @@ def observe_calendar(
     return SourceObservation(
         calendar.id, observed, expires, commitments=tuple(commitments),
         covered_day=day if complete else None,
+        cancelled_ids=tuple(sorted(cancelled)),
     )

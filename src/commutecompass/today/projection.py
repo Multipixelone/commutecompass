@@ -13,6 +13,7 @@ from .evidence import AlarmEvidence, alarm_document, as_utc
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, sleep_opportunity, validate_sleep_goal_minutes
 
 _TTL = timedelta(seconds=180)
+MAX_REVISION = 9_007_199_254_740_991
 _ZONE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.+-]*(?:/[A-Za-z_][A-Za-z0-9_.+-]*)*")
 
 Mode = Literal["in_person", "remote", "unknown"]
@@ -44,6 +45,7 @@ class Commitment:
     prep_at: datetime | None = None
     leave_at: datetime | None = None
     return_confirmed: bool = False  # Private calendar evidence; never serialized directly.
+    journey_end_at: datetime | None = None  # Private planned arrival; never serialized in Today.
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,7 @@ class SourceObservation:
     _: KW_ONLY
     commitments: tuple[Commitment, ...] = ()
     covered_day: WakingDay | None = None
+    cancelled_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +74,7 @@ class _Evidence:
     expires_at: datetime
     complete: bool
     commitments: tuple[Commitment, ...]
+    cancelled_ids: tuple[str, ...] = ()
 
 
 def _utc_boundary(boundary: datetime, zone: ZoneInfo) -> datetime:
@@ -106,6 +110,7 @@ def _fresh_evidence(source: SourceObservation, now: datetime, day: WakingDay) ->
         if (
             source.observed_at is not None or source.expires_at is not None
             or source.commitments or source.covered_day is not None
+            or source.cancelled_ids
         ):
             raise ValueError("inconsistent missing source evidence")
         return None
@@ -121,13 +126,19 @@ def _fresh_evidence(source: SourceObservation, now: datetime, day: WakingDay) ->
         if coverage.end <= coverage.start:
             raise ValueError("invalid source coverage bounds")
         complete = coverage == day
-    return _Evidence(observed, expires, complete, source.commitments)
+    for cancelled_id in source.cancelled_ids:
+        if not isinstance(cancelled_id, str) or not cancelled_id:
+            raise ValueError("invalid cancelled occurrence id")
+    return _Evidence(observed, expires, complete, source.commitments, tuple(source.cancelled_ids))
 
 
 def _normalize(commitment: Commitment) -> Commitment:
     start, end = as_utc(commitment.start_at), as_utc(commitment.end_at)
     prep = as_utc(commitment.prep_at) if commitment.prep_at is not None else None
     leave = as_utc(commitment.leave_at) if commitment.leave_at is not None else None
+    journey_end = (
+        as_utc(commitment.journey_end_at) if commitment.journey_end_at is not None else None
+    )
     mode = commitment.mode
     if (
         not isinstance(commitment.occurrence_id, str) or not commitment.occurrence_id
@@ -140,9 +151,15 @@ def _normalize(commitment: Commitment) -> Commitment:
         raise ValueError("invalid commitment evidence")
     if mode == "unknown" or prep is None or (mode == "in_person" and leave is None):
         prep, leave = None, None
+    if not (
+        mode == "in_person" and leave is not None and journey_end is not None
+        and leave < journey_end <= start
+    ):
+        journey_end = None
     return Commitment(
         commitment.occurrence_id, start, end,
         label=commitment.label, mode=mode, prep_at=prep, leave_at=leave,
+        journey_end_at=journey_end,
     )
 
 
@@ -183,6 +200,7 @@ def _timeline(
 ) -> tuple[dict[str, object], list[tuple[datetime, Commitment]], datetime | None]:
     configured: set[str] = set()
     evidence: list[_Evidence] = []
+    cancelled: set[str] = set()
     commitments: dict[str, Commitment] = {}
     sleep_spans: list[tuple[datetime, Commitment]] = []
     for source in sources:
@@ -193,8 +211,13 @@ def _timeline(
         if record is None:
             continue
         evidence.append(record)
+        cancelled.update(record.cancelled_ids)
+
+    for record in evidence:
         for item in record.commitments:
             normalized = _normalize(item)
+            if normalized.occurrence_id in cancelled:
+                continue
             if normalized.end_at <= day.start:
                 continue
             # Protect known boundaries even for incomplete commutes and spans
@@ -228,6 +251,7 @@ def _timeline(
 def project_today(
     now: datetime, timezone: str, sources: Sequence[SourceObservation], *,
     alarm: AlarmEvidence | None = None, sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
+    revision: int | None = None,
 ) -> dict[str, object]:
     """Assemble a v1 document without consulting a clock or upstream source.
 
@@ -235,6 +259,8 @@ def project_today(
     normalized to UTC). Root expiry never renews branch deadlines. Sleep
     opportunity inherits the root, planned alarm and timeline deadlines.
     """
+    if revision is not None and (type(revision) is not int or not 1 <= revision <= MAX_REVISION):
+        raise ValueError("invalid revision")
     goal_minutes = validate_sleep_goal_minutes(sleep_goal_minutes)
     now = as_utc(now)
     day = waking_day(now, timezone)
@@ -251,6 +277,7 @@ def project_today(
     document: dict[str, object] = {
         "version": 1,
         "source": "commutecompass",
+        **({"revision": revision} if revision is not None else {}),
         "observed_at": _timestamp(now),
         "expires_at": _timestamp(min(now + _TTL, day.end)),
         "timezone": timezone,

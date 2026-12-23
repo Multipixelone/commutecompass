@@ -118,12 +118,12 @@ def _serve(conn: socket.socket, deadline: float, store: SnapshotStore) -> None:
         status, body = 400, _ERROR
     else:
         status, body = 404, _ERROR
-        if path == b"/v1/today":
+        if path in (b"/v1/today", b"/v1/plan"):
             if method != b"GET":
                 status = 405
             else:
                 try:
-                    snapshot = store.read()
+                    snapshot = store.read() if path == b"/v1/today" else store.read_plan()
                 except Exception:  # noqa: BLE001 - the injected clock may raise any exception
                     # No source, clock or internal exception details on the wire.
                     snapshot = None

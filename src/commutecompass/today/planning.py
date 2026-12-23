@@ -230,6 +230,7 @@ def _timing(event: Event, plan: Plan, observed: datetime) -> Timing | None:
     start, end = as_utc(event.start), as_utc(event.end)
     if not prep <= start < end:
         return None
+    journey_end: datetime | None = None
     if plan.event.virtual:
         if leave is not None or plan.route is not None:
             return None
@@ -239,9 +240,13 @@ def _timing(event: Event, plan: Plan, observed: datetime) -> Timing | None:
             return None
         if not prep <= leave <= start:
             return None
+        arrive = as_utc(route.arrive_at)
+        if leave < arrive <= start:
+            journey_end = arrive
     return Timing(observed, observed + TTL, Commitment(
         commitment_id(event), start, end,
-        mode="remote" if plan.event.virtual else "in_person", prep_at=prep, leave_at=leave,
+        mode="remote" if plan.event.virtual else "in_person",
+        prep_at=prep, leave_at=leave, journey_end_at=journey_end,
     ))
 
 
