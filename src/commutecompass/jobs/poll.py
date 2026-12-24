@@ -6,6 +6,7 @@ import logging
 import math
 from collections.abc import Callable
 from datetime import UTC, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from commutecompass.clarification_delivery import deliver_one
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from commutecompass.llm import OpencodeGoClient
     from commutecompass.notify import Notifier
     from commutecompass.store import Store
+    from commutecompass.venues import VenueRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +173,23 @@ def run(
             token=config.opencode_go_token,
             model=config.opencode_go.model,
         )
+
+    replan_registry: VenueRegistry | None = None
+
+    def replan_venues() -> VenueRegistry | None:
+        """Current place notes and venues, read at most once per poll.
+
+        Without notes the resolver's cache already holds planned destinations.
+        Call inside the per-event error handling: this must not stop reminders.
+        """
+        nonlocal replan_registry
+        if replan_registry is None and config.paths.places_dir:
+            from commutecompass.venues import VenueRegistry
+
+            replan_registry = VenueRegistry.load(
+                Path(config.paths.venues_file), config.paths.places_dir,
+            )
+        return replan_registry
 
     # Pin membership before I/O crosses the cutoff. Due/expiry checks still
     # use the live clock and are not confined to one planning day.
@@ -447,7 +466,7 @@ def run(
                 new_plan = _plan_event_fn(
                     plan.event,
                     config=config,
-                    venues=None,  # will be loaded by planner if needed
+                    venues=replan_venues(),
                     store=_store,
                     llm=None,  # not needed for replan; location already resolved
                     ha_zones=ha_zones,
@@ -521,7 +540,7 @@ def run(
                 new_plan = _plan_event_fn(
                     plan.event,
                     config=config,
-                    venues=None,
+                    venues=replan_venues(),
                     store=_store,
                     llm=None,
                     ha_zones=ha_zones,

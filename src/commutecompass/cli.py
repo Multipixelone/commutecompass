@@ -994,7 +994,7 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
         client_secret_json=cfg.google_oauth_client_secret_json,
         token_path=token_path,
     )
-    venues = VenueRegistry.load(Path(cfg.paths.venues_file))
+    venues = VenueRegistry.load(Path(cfg.paths.venues_file), cfg.paths.places_dir)
     llm = OpencodeGoClient(
         endpoint=cfg.opencode_go.endpoint,
         token=cfg.opencode_go_token,

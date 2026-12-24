@@ -52,6 +52,26 @@ let
   timers = config.systemd.timers;
   dataDirValid = dataDir: lib.all (item: item.assertion)
     (evaluate { services.commutecompass.dataDir = dataDir; }).assertions;
+
+  # Both have Today enabled, so placesDir is the only difference.
+  placesMount = "/run/commutecompass-places";
+  withPlacesDir = placesDir: evaluate {
+    services.commutecompass = { inherit placesDir; today.enable = true; };
+  };
+  ownServices = placesDir: lib.filterAttrs (name: _: lib.hasPrefix "commutecompass-" name)
+    (withPlacesDir placesDir).systemd.services;
+  noPlaces = ownServices null;
+  places = ownServices "/home/example/My Places";
+  binds = service: service.serviceConfig.BindReadOnlyPaths or [];
+  # Any spelling of the variable, or of the mount in another setting, counts.
+  mentionsPlaces = service: lib.hasInfix "places" (lib.toLower (builtins.toJSON {
+    inherit (service) environment;
+    serviceConfig = builtins.removeAttrs service.serviceConfig [ "ExecStart" "ExecStartPre" ];
+  }));
+  placesServices = [
+    "commutecompass-alarm-publish" "commutecompass-morning" "commutecompass-poll"
+    "commutecompass-today" "commutecompass-tomorrow"
+  ];
 in
 assert lib.all (path: !(dataDirValid path)) [
   "/var/lib/../etc" "/var/lib/." "/var/lib/.." "/var/lib//commutecompass"
@@ -83,6 +103,22 @@ assert (evaluate { services.commutecompass.morningTime = "07:00:00 UTC"; })
 assert timers.commutecompass-alarm-publish.timerConfig.Persistent;
 assert builtins.elem "skill-test" config.users.groups.commutecompass.members;
 assert builtins.any (package: package.name == "commutecompass-skill") config.environment.systemPackages;
+# Place notes: unset adds nothing; set reaches only the services that plan.
+assert noPlaces ? commutecompass-today;
+assert lib.all (service: !(mentionsPlaces service) && binds service == []) (lib.attrValues noPlaces);
+assert lib.attrNames (lib.filterAttrs (_: mentionsPlaces) places) == placesServices;
+assert lib.all (name:
+  binds places.${name} == [ "\"-/home/example/My Places\":${placesMount}:norbind" ]
+  && builtins.elem "COMMUTECOMPASS_PLACES_DIR=${placesMount}" places.${name}.serviceConfig.Environment
+  # Existing variables survive, and the home stays hidden.
+  && lib.all (item: builtins.elem item places.${name}.serviceConfig.Environment)
+    (noPlaces.${name}.serviceConfig.Environment or [])
+  && places.${name}.serviceConfig.ProtectHome == true
+) placesServices;
+assert lib.all (name: places.${name}.serviceConfig.ProtectHome == noPlaces.${name}.serviceConfig.ProtectHome)
+  (lib.attrNames places);
+assert lib.all (item: item.assertion) (withPlacesDir "/home/example/My Places").assertions;
+assert !(lib.all (item: item.assertion) (withPlacesDir "${builtins.storeDir}/synthetic-places").assertions);
 pkgs.runCommand "commutecompass-module-eval" {} ''
   ${services.commutecompass-poll.serviceConfig.ExecStart}
   ${services.commutecompass-morning.serviceConfig.ExecStart}

@@ -122,7 +122,7 @@ def collect(
             access = ""
         try:
             venues = (
-                VenueRegistry.load(Path(config.paths.venues_file))
+                VenueRegistry.load(Path(config.paths.venues_file), config.paths.places_dir)
                 if access and not traveling else None
             )
         except Exception:  # noqa: BLE001 - calendar evidence can survive missing planning configuration

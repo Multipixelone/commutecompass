@@ -170,7 +170,7 @@ def run(config: Config, *, silent: bool = False) -> None:
             logger.warning("HA fetch_zones raised in morning: %s", exc)
             ha_zones = {}
 
-    venue_registry = VenueRegistry.load(Path(config.paths.venues_file))
+    venue_registry = VenueRegistry.load(Path(config.paths.venues_file), config.paths.places_dir)
 
     # Lazily create LLM client only if we have events with locations
     from commutecompass.llm import OpencodeGoClient

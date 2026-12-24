@@ -73,6 +73,7 @@ def resolve(
     Pipeline (§6.10, with HA zones in front):
     1. Empty raw or non-actionable placeholder → None
     1b. HA zone friendly_name match → return (not cached, so HA edits propagate)
+    1c. Place note match → return (not cached, so edits and removals propagate)
     2. Cache hit (store.get_geocode) → return cached
     3. Venue registry match → cache + return
     4. looks_like_address → geocode → cache + return
@@ -103,6 +104,13 @@ def resolve(
                 lon=zone.lon,
                 source="ha_zone",
             )
+
+    # ── Step 1c: place note match ─────────────────────────────────────────────
+    # Poll replans without a registry when no notes are configured.
+    place = venues.match_place(raw) if venues is not None else None
+    if place is not None:
+        log.debug("resolver: place note match")
+        return place
 
     # ── Step 2: cache hit ───────────────────────────────────────────────────────
     cached = store.get_geocode(cache_key)

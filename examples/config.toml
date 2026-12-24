@@ -67,6 +67,10 @@ poll_staleness_minutes = 15
 
 [paths]
 venues_file = "/etc/commutecompass/known_venues.yaml"
+# Optional folder of Markdown place notes, checked before venues_file and only
+# ever read. See "Place notes" in README.md. On NixOS, set
+# services.commutecompass.placesDir instead: the services cannot see /home.
+# places_dir = "/home/example/vault/Places"
 db_path = "/var/lib/commutecompass/state.db"
 oauth_token_path = "/var/lib/commutecompass/google_token.json"
 # Static GTFS index written by `commutecompass gtfs-refresh` (identity bridge).

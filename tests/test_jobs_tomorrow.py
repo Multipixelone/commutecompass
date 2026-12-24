@@ -679,3 +679,18 @@ def test_verified_empty_tomorrow_publishes_fallback(tomorrow_config: Config) -> 
         "deadline_at": datetime(2026, 10, 16, 12, tzinfo=NYC_TZ).isoformat(),
         "manual_snoozes": "",  # Fallback cannot inherit a manual alarm's budget.
     }
+
+
+# Catches: the evening alarm (and wake publishing, which shares this path)
+# planning against the YAML venues only.
+def test_tomorrow_plans_with_place_notes(tomorrow_config: Config, tmp_path: Path) -> None:
+    (tmp_path / "200 Example St.md").write_text("---\nstation: Noted terminal\n---\n")
+    tomorrow_config.paths.places_dir = str(tmp_path)
+    event = _tomorrow_events()[0]
+    with patch("commutecompass.jobs.tomorrow.CalendarClient") as calendar, patch(
+        "commutecompass.jobs.tomorrow.plan_event", return_value=Plan(event=event, error="unused"),
+    ) as plan, patch("commutecompass.ha_client.fetch_zones", return_value={}):
+        calendar.return_value.fetch_events.return_value = [event]
+        tomorrow_run(tomorrow_config)
+    plan.assert_called_once()
+    assert plan.call_args.kwargs["venues"].match("200 Example St").value == "Noted terminal"

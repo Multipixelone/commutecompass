@@ -62,6 +62,26 @@ Naps remain separate. For a relative nap, use `alarm nap 30`; `alarm nap --until
 
 See [`examples/config.toml`](./examples/) and [`examples/env.example`](./examples/) for the full configuration schema. Architecture and implementation notes live in [`AGENTS.md`](./AGENTS.md).
 
+### Place notes
+
+Keep destinations as Markdown notes, one per place, in a single folder such as `Places/` in an Obsidian vault. Set `paths.places_dir`, or `services.commutecompass.placesDir` on NixOS. CommuteCompass only reads the folder. The filename is the place's name, and all properties are optional:
+
+```markdown
+---
+aliases: [Sample Studio, Studio Example]
+station: Example Terminal
+address: 200 Example St, New York, NY 10001
+coordinates: "40.7000, -74.0000"
+---
+```
+
+- **Destination.** Routing sends one text to Google: `station` if set, else `address`, else `coordinates`. Add `coordinates` even with the others: they allow a rough estimate when Google is unavailable, and tell reminders you have arrived. A note with none of the three is ignored.
+- **Matching.** Home Assistant zones come first. Then an exact filename or alias match, then a close one; notes go before `known_venues.yaml` at each step. A filename beats another note's alias. A name claimed twice is ignored for both notes.
+- **Other properties.** `zone`, `radius` and `within` are ignored here. Your home origin always comes from the private config.
+- **Mistakes.** An unusable note is skipped and an unavailable folder means only `known_venues.yaml` is used. Logs give counts, not names or locations.
+
+**When an edit applies.** The next time an event is planned, with no cache to clear. Saved plans do not change by themselves: the morning run updates them, or run `commutecompass-skill refresh` to do it now. Until then Today shows that event's timing as unknown, and its reminders keep the old times. Automatic wake alarms are replanned separately, so one can move first. `poll` replans an event only for a new transit alert, or near departure with Home Assistant enabled, and saves only a significant change. If you remove a note and the place can no longer be found, a refresh keeps the last good plan.
+
 ## Real-time delays: capability and limitations
 
 Enable `[realtime].enabled` to query GTFS-RT trip updates. Automatic padding

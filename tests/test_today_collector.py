@@ -435,6 +435,72 @@ def test_collector_uses_only_verified_scheduled_commute_timing(
         assert timeline["usable_intervals"] == []
 
 
+# Catches: applying the resolver's cache rules to a noted place, vouching for a
+# plan made before its note was edited, or rejecting a zone the resolver prefers.
+@pytest.mark.parametrize(("case", "timing"), [
+    ("stale-cache-without-note", "unknown"), ("stale-cache", "known"),
+    ("fresh-plan-stale-cache", "known"), ("note-edited", "unknown"), ("ha-zone", "known"),
+])
+def test_place_notes_decide_whether_saved_timing_is_current(
+    config: Config, monkeypatch: pytest.MonkeyPatch, case: str, timing: str,
+) -> None:
+    raw = "Synthetic studio"  # Also a YAML venue, at "Synthetic street address".
+    places = Path(config.paths.db_path).parent / "Places"
+    places.mkdir()
+    config.paths.places_dir = str(places)
+    destination = ResolvedLocation(
+        kind="station", value="Synthetic terminal", lat=1, lon=2, source="known_venues",
+    )
+    if case == "stale-cache-without-note":
+        destination = ResolvedLocation(
+            kind="address", value="Synthetic street address", lat=0, lon=0, source="known_venues",
+        )
+    else:
+        station = "Edited terminal" if case == "note-edited" else "Synthetic terminal"
+        (places / f"{raw}.md").write_text(f"---\nstation: {station}\ncoordinates: [1, 2]\n---\n")
+    if case == "ha-zone":
+        config.home_assistant.enabled = True
+        destination = ResolvedLocation(kind="address", value=raw, lat=3, lon=4, source="ha_zone")
+    start, end = _at("2026-12-21T22:00:00Z"), _at("2026-12-21T23:00:00Z")
+    depart, arrive = _at("2026-12-21T21:21:00Z"), _at("2026-12-21T21:55:00Z")
+    route = Route(legs=[], depart_at=depart, arrive_at=arrive, total_duration_seconds=2040)
+    store = Store(config.paths.db_path)
+    if "stale-cache" in case:
+        store.cache_geocode(raw.casefold(), ResolvedLocation(
+            kind="address", value="Older address", source="geocode",
+        ))
+    if case != "fresh-plan-stale-cache":
+        assert store.reconcile_morning_plan(Plan(
+            event=Event(
+                id="noted", calendar_id=_CAL.id, calendar_name=_CAL.name, title="Synthetic",
+                start=start, end=end, location_raw=raw, location_effective=raw,
+                calendar_virtual=False, location_resolved=destination,
+            ),
+            route=route, prep_at=_at("2026-12-21T20:35:00Z"), leave_at=_at("2026-12-21T21:00:00Z"),
+        ), _at("2026-12-21T12:00:00Z"), expected=None)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"access_token": "synthetic-access"})
+        return httpx.Response(200, json={"items": [
+            _event_row("noted", start.isoformat(), end.isoformat(), location=raw),
+        ]})
+
+    routed: list[str] = []
+
+    def fresh_route(_origin: Origin, to: ResolvedLocation, *_args: object) -> Route:
+        routed.append(to.value)
+        return route
+
+    monkeypatch.setattr(today_service, "_clock", lambda: _NOW)
+    monkeypatch.setattr(httpx, "Client", _client_for(upstream))
+    monkeypatch.setattr("commutecompass.today.planning.plan_route", fresh_route)
+    collected = today_service.collect(config, {_CAL.id: _LEAD})
+    (item,) = collected.sources[0].commitments
+    assert ("known" if item.prep_at is not None else "unknown") == timing
+    assert routed == (["Synthetic terminal"] if case == "fresh-plan-stale-cache" else [])
+
+
 @pytest.mark.parametrize("case", [
     "self-created", "accepted-invite", "declined-invite", "tentative-rsvp", "tentative-event",
     "rescheduled-start", "rescheduled-end", "prep-conflict", "prep-touches", "unplanned",

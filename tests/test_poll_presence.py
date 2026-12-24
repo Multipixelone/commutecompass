@@ -10,7 +10,16 @@ import pytest
 
 from commutecompass.config import Config
 from commutecompass.jobs.poll import _present_at_destination, run
-from commutecompass.models import CurrentLocation, Event, PingEntry, Plan, ResolvedLocation, Route
+from commutecompass.models import (
+    Alert,
+    CurrentLocation,
+    Event,
+    PingEntry,
+    Plan,
+    ResolvedLocation,
+    Route,
+)
+from commutecompass.planner import plan_event
 from commutecompass.store import Store
 from commutecompass.timeutil import NYC_TZ
 
@@ -611,3 +620,67 @@ def test_pending_order_is_instant_order_not_iso_order(store: Store) -> None:
         store.schedule_ping(PingEntry(id=str(index), event_id=str(index), kind="leave",
                                       fire_at=deadline, message="leave"))
     assert [p.id for p in store.pending_pings(NOW)] == ["1", "2", "0"]
+
+
+# Catches: a replan that ignores notes and goes back to an older cached
+# destination, on either replan path.
+@pytest.mark.parametrize("trigger", ["location", "alert"])
+def test_replan_routes_to_the_current_place_note(
+    config: Config, store: Store, tmp_path: Any, trigger: str,
+) -> None:
+    places = tmp_path / "Places"
+    places.mkdir()
+    (places / "Synthetic hall.md").write_text("---\nstation: Current terminal\n---\n")
+    (tmp_path / "venues.yaml").write_text("[]")
+    config.paths.places_dir = str(places)
+    config.home_assistant.enabled = trigger == "location"
+    store.cache_geocode("synthetic hall", ResolvedLocation(
+        kind="address", value="Old address", source="geocode",
+    ))
+    plan = plan_at(lon=1)
+    plan.event.location_raw = plan.event.location_effective = "Synthetic hall"
+    store.upsert_plan(plan)
+    alerts = [Alert(id="a", header="Delay", description="Delay")] if trigger == "alert" else []
+    with patch("commutecompass.routing.plan_route", return_value=plan.route) as route:
+        poll(config, store, plan_event_fn=plan_event, fetch_alerts_fn=lambda **kw: alerts,
+             select_alerts_fn=lambda found, *a, **kw: found)
+    route.assert_called_once()
+    assert route.call_args.kwargs["destination"].value == "Current terminal"
+
+
+# Catches: loading notes or venues outside the per-event error handling, which
+# would abort the poll before its later work and heartbeat, or logging what the
+# venues file says rather than where it is wrong.
+@pytest.mark.parametrize(("venues", "where"), [
+    pytest.param(None, "", id="missing"),
+    pytest.param("- aliases: [Sentinel Hall]\n  resolves_to: {kind: address, value: 1 Sentinel St}\n" * 2,
+                 "entries 1 and 2", id="duplicate-alias"),
+    pytest.param("- aliases: [Fine]\n  resolves_to: {kind: address, value: Fine}\n"
+                 "- aliases: [Sentinel Hall]\n  resolves_to: {kind: Sentinel, value: 1 Sentinel St}\n",
+                 "entry 2", id="invalid-entry"),
+    pytest.param("- aliases: [Fine]\n- aliases: Sentinel Hall: 1 Sentinel St\n", "line 2",
+                 id="invalid-yaml"),
+    pytest.param("- aliases: [!!bool 1 Sentinel St]\n", "", id="mistagged-yaml"),
+])
+def test_venue_load_failure_during_replan_does_not_stop_reminders(
+    config: Config, store: Store, tmp_path: Any, caplog: pytest.LogCaptureFixture,
+    venues: str | None, where: str,
+) -> None:
+    caplog.set_level("DEBUG")
+    config.paths.places_dir = str(tmp_path)
+    if venues is not None:
+        (tmp_path / "venues.yaml").write_text(venues)
+    store.upsert_plan(plan_at("needs-replan", lon=1))
+    due = plan_at("due-now", lon=2)
+    due.leave_at = NOW - timedelta(minutes=1)
+    schedule(store, due)
+    planner = MagicMock()
+    alert = Alert(id="a", header="Delay", description="Delay")
+    notifier, _ = poll(config, store, plan_event_fn=planner, fetch_alerts_fn=lambda **kw: [alert],
+                       select_alerts_fn=lambda found, *a, **kw: found)
+    planner.assert_not_called()
+    assert [call.args[0] for call in notifier.send.call_args_list] == ["leave"]
+    assert store.get_job_heartbeat("poll") == NOW
+    for path in ("Replan failed", "Location replan failed"):  # Both replan paths ran.
+        assert any(path in message and where in message for message in caplog.messages)
+    assert "sentinel" not in caplog.text.casefold()

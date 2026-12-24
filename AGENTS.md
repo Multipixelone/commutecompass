@@ -69,7 +69,8 @@ commutecompass --config examples/config.toml tomorrow --dry-run
 
 - `config.py`: TOML + env loading into `Config`; `redact_for_display`, `update_config_field` for the `config` CLI
 - `calendar_client.py`: OAuth/token + Google Calendar fetch
-- `resolver.py`: raw location -> cache/venues/geocode/LLM pipeline
+- `resolver.py`: raw location -> HA zone/place note/cache/venues/geocode/LLM pipeline
+- `places.py`: read-only, fault-tolerant reader for the optional place-note folder; `venues.py` matches notes before `known_venues.yaml`. Note matches are never cached
 - `planner.py`: event -> resolved location -> route -> leave/prep times
 - `store.py`: SQLite state (plans, pings, geocode cache, alerts_seen)
 - `format.py`: Telegram MarkdownV2-safe messages

@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import pytest
@@ -535,6 +535,18 @@ class TestPlanCommand:
         ctx["save"].assert_called_once()
         assert ctx["store"].get_plan(event.id) is not None
         assert ctx["store"].get_plan(other.id) is None
+
+    def test_plan_uses_configured_place_notes(
+        self, runner: CliRunner, unsaved_plan_context: dict[str, Any], tmp_path: Path,
+    ) -> None:
+        """Catches the CLI planning against the YAML venues only."""
+        from commutecompass.venues import VenueRegistry
+
+        ctx = unsaved_plan_context
+        ctx["cfg"].paths.places_dir = str(tmp_path)
+        result = runner.invoke(cli, ["plan", ctx["event"].id])
+        assert result.exit_code == 0, result.output
+        assert str(tmp_path) in cast(mock.Mock, VenueRegistry.load).call_args.args
 
     @pytest.mark.parametrize("has_other_event", [False, True])
     def test_unsaved_plan_missing_id_never_plans_unrelated_event(

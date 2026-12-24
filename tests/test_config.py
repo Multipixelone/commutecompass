@@ -1369,3 +1369,20 @@ class TestGtfsDbPath:
         )
         assert cfg.gtfs_db_path == "index.db"
         cfg.ensure_distinct_db_paths()
+
+
+# Catches: notes being enabled by default, or the NixOS services reading the
+# unmounted home path from config.toml instead of their private mount.
+def test_places_dir_is_opt_in_and_environment_overrides_it(
+    minimal_toml: Path, required_env: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, value in required_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("COMMUTECOMPASS_PLACES_DIR", raising=False)
+    assert load_config(minimal_toml).paths.places_dir is None
+    minimal_toml.write_text(minimal_toml.read_text().replace(
+        "[paths]\n", '[paths]\nplaces_dir = "/home/example/Places"\n', 1,
+    ))
+    assert load_config(minimal_toml).paths.places_dir == "/home/example/Places"
+    monkeypatch.setenv("COMMUTECOMPASS_PLACES_DIR", "/run/example-places")
+    assert load_config(minimal_toml).paths.places_dir == "/run/example-places"

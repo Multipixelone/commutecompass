@@ -3483,3 +3483,21 @@ def test_morning_schedules_pings_in_fall_back_hour(minimal_config: Config, fold:
         pending = store.get_pending_ping(event.id, kind)
         assert pending is not None, f"{kind} ping dropped in fall-back hour"
         assert utc(pending.fire_at) == utc(expected)
+
+
+# Catches: the morning digest planning against the YAML venues only.
+@pytest.mark.usefixtures("wide_today_window")
+def test_morning_plans_with_place_notes(
+    minimal_config: Config, today_events: list[Event], tmp_path: Path,
+) -> None:
+    (tmp_path / "200 Example St.md").write_text("---\nstation: Noted terminal\n---\n")
+    minimal_config.paths.places_dir = str(tmp_path)
+    event = today_events[0]
+    with patch("commutecompass.jobs.morning.CalendarClient") as calendar, patch(
+        "commutecompass.jobs.morning.fetch_alerts", return_value=[],
+    ), patch("commutecompass.jobs.morning.build_notifier"), patch(
+        "commutecompass.jobs.morning.plan_event", return_value=Plan(event=event, error="unused"),
+    ) as plan:
+        calendar.return_value.fetch_events.return_value = [event]
+        morning_run(minimal_config)
+    assert plan.call_args.kwargs["venues"].match("200 Example St").value == "Noted terminal"

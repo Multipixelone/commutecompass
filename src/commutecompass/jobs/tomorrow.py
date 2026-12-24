@@ -206,7 +206,7 @@ def plan_window(
             logger.warning("HA fetch_zones raised in tomorrow: %s", exc)
             ha_zones = {}
 
-    venue_registry = VenueRegistry.load(Path(config.paths.venues_file))
+    venue_registry = VenueRegistry.load(Path(config.paths.venues_file), config.paths.places_dir)
 
     from commutecompass.llm import OpencodeGoClient
     llm_client = OpencodeGoClient(

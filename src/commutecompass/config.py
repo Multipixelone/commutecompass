@@ -51,6 +51,9 @@ class PathsConfig(BaseModel):
     # Static GTFS identity-bridge index written by `gtfs-refresh` (kept separate
     # from the state DB).  Defaults to `gtfs.db` next to `db_path`.
     gtfs_db_path: str = ""
+    # Optional folder of Markdown place notes; only ever read.  The environment
+    # variable COMMUTECOMPASS_PLACES_DIR overrides it (see load_config).
+    places_dir: str | None = None
 
     @model_validator(mode="after")
     def _default_gtfs_db_path(self) -> PathsConfig:
@@ -600,6 +603,10 @@ def load_config(toml_path: Path) -> Config:
             raise ConfigError([], message="TELEGRAM_CHAT_ID: expected integer") from None
     if ha_enabled:
         raw["home_assistant_token"] = env[_HA_TOKEN_ENV_VAR]
+
+    # The NixOS services see the folder at a private mount, not its real path.
+    if (places_dir := os.environ.get("COMMUTECOMPASS_PLACES_DIR")) and "paths" in raw:
+        raw["paths"]["places_dir"] = places_dir
 
     return Config.model_validate(raw)
 

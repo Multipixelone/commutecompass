@@ -13,6 +13,20 @@ let
     "ExecStartPre" "StateDirectory" "StateDirectoryMode" "ReadWritePaths" "Environment"
   ];
 
+  # Place notes live in a user's home, which ProtectHome hides (and a 0700 home
+  # would block). Show the services that plan only this folder, read-only, at a
+  # neutral path. "-" lets a unit start without it.
+  placesMount = "/run/commutecompass-places";
+  placesEnv = lib.optional (cfg.placesDir != null) "COMMUTECOMPASS_PLACES_DIR=${placesMount}";
+  placesBind = lib.optionalAttrs (cfg.placesDir != null) {
+    BindReadOnlyPaths = [ "\"-${cfg.placesDir}\":${placesMount}:norbind" ];
+  };
+  withPlaces = service: lib.recursiveUpdate service {
+    serviceConfig = placesBind // {
+      Environment = service.serviceConfig.Environment ++ placesEnv;
+    };
+  };
+
   # Wrapper for chat-driven skill invocations (skills/commutecompass/scripts/*).
   # The systemd units have EnvironmentFile= injected by the unit; interactive
   # shells don't, so we source the env file ourselves and bake in --config so
@@ -35,6 +49,8 @@ let
       . "$env_file"
       set +a
       export COMMUTECOMPASS_CONFIG=${lib.escapeShellArg configPath}
+      ${lib.optionalString (cfg.placesDir != null)
+        "export COMMUTECOMPASS_PLACES_DIR=${lib.escapeShellArg cfg.placesDir}"}
       exec commutecompass --config ${lib.escapeShellArg configPath} "$@"
     '';
   };
@@ -160,6 +176,26 @@ in {
     venuesFile = lib.mkOption {
       type = lib.types.path;
       description = "Path to known_venues.yaml.";
+    };
+
+    placesDir = lib.mkOption {
+      # A string, never a Nix path: a path literal would copy the notes to the store.
+      type = lib.types.nullOr (lib.types.strMatching "/[^\"'\\:%$[:cntrl:]]*[^\"'\\:%$/[:cntrl:]]");
+      default = null;
+      example = "/home/example/vault/Places";
+      description = ''
+        Optional folder of Markdown place notes, read before known_venues.yaml.
+        Write it as a quoted string. Only the path enters the Nix store.
+
+        The planning services and Today see just this folder, read-only. Its
+        parents may be private, but `user` must be able to read the folder and
+        the notes themselves. A missing folder does not stop a service. Today
+        needs a restart if the folder is created or replaced while it runs;
+        edits to notes do not. Overrides `paths.places_dir` in config.toml.
+
+        `commutecompass-skill` reads the original path as the invoking user, who
+        needs access to it. A plain `commutecompass` command uses config.toml.
+      '';
     };
 
     environmentFile = lib.mkOption {
@@ -355,6 +391,9 @@ in {
       assertion = builtins.match "^/var/lib/[A-Za-z0-9._-]+$" cfg.dataDir != null
         && !(builtins.elem (baseNameOf cfg.dataDir) [ "." ".." ]);
       message = "services.commutecompass.dataDir must be /var/lib/<name> with only letters, digits, '.', '_' or '-' in name (not '.' or '..'; got: ${cfg.dataDir})";
+    } {
+      assertion = cfg.placesDir == null || !(lib.hasPrefix builtins.storeDir cfg.placesDir);
+      message = "services.commutecompass.placesDir must be a quoted path outside the Nix store, which is world-readable";
     }] ++ lib.optionals cfg.today.enable [{
       assertion = builtins.match "/run/[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*\\.sock" cfg.today.socketPath != null
         && builtins.stringLength cfg.today.socketPath < 104;
@@ -411,15 +450,17 @@ in {
     ];
 
     systemd.services."commutecompass-gtfs-refresh" = mkPlainService "gtfs-refresh" "commutecompass static GTFS refresh";
-    systemd.services."commutecompass-morning"  = mkService      "morning"  "commutecompass morning digest";
-    systemd.services."commutecompass-poll"     = mkService      "poll"     "commutecompass poll tick";
-    systemd.services."commutecompass-tomorrow" = mkPlainService "tomorrow" "commutecompass tomorrow-alarm push";
+    systemd.services."commutecompass-morning"  = withPlaces (mkService      "morning"  "commutecompass morning digest");
+    systemd.services."commutecompass-poll"     = withPlaces (mkService      "poll"     "commutecompass poll tick");
+    systemd.services."commutecompass-tomorrow" = withPlaces (mkPlainService "tomorrow" "commutecompass tomorrow-alarm push");
 
     systemd.services."commutecompass-today" = lib.mkIf cfg.today.enable {
       description = "CommuteCompass Today read-only snapshot service";
       wantedBy = [ "multi-user.target" ];
       inherit (serviceDefaults) after wants;
-      serviceConfig = todayService // {
+      serviceConfig = todayService // placesBind // lib.optionalAttrs (placesEnv != []) {
+        Environment = placesEnv;
+      } // {
         Type = "simple";
         ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/commutecompass-today"
           "--config" configPath "--socket-path" cfg.today.socketPath
@@ -456,7 +497,7 @@ in {
     );
     systemd.services."commutecompass-alarm-publish" = lib.mkIf cfg.alarm.enable (
       # Operational fallback/conflict warnings use the normal notifier framing.
-      mkService "alarm publish" "commutecompass publish wake alarm"
+      withPlaces (mkService "alarm publish" "commutecompass publish wake alarm")
     );
     systemd.timers."commutecompass-alarm-publish" = lib.mkIf cfg.alarm.enable {
       description = "Publish commutecompass wake alarm periodically";

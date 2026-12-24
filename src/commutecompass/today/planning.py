@@ -137,7 +137,10 @@ def _matches_policy(
     resolved = saved.event.location_resolved
     if resolved is None or not raw or _is_placeholder(raw):
         return False
-    venue = venues.match(raw)
+    place = venues.match_place(raw)
+    # A live HA zone precedes a note of the same name, so it is not a mismatch.
+    zoned = resolved.source == "ha_zone" and place is not None
+    venue = venues.match(raw) if not zoned else None
     if venue is not None and (venue.kind, venue.value, venue.lat, venue.lon) != (
         resolved.kind, resolved.value, resolved.lat, resolved.lon,
     ):
@@ -146,7 +149,9 @@ def _matches_policy(
         return False
     if resolved.source == "ha_zone" and not config.home_assistant.enabled:
         return False
-    if not _physical_inputs(connection, raw, resolved):
+    # The resolver never consults its cache for a noted place; an old row there
+    # says nothing about this destination.
+    if place is None and not _physical_inputs(connection, raw, resolved):
         return False
     forced_mode = get_effective_mode(raw, config)
     if forced_mode is not None:
@@ -207,8 +212,11 @@ def _fresh_plan(
     # fallback. Match the planner's known-venue resolution; do not guess a place.
     if config.weather.enabled or config.realtime.enabled or config.home_assistant.enabled:
         return None
-    resolved: ResolvedLocation | None = venues.match(event.location_effective or "")
-    if resolved is None or not _physical_inputs(connection, event.location_effective or "", resolved):
+    raw = event.location_effective or ""
+    resolved: ResolvedLocation | None = venues.match(raw)
+    if resolved is None or (
+        venues.match_place(raw) is None and not _physical_inputs(connection, raw, resolved)
+    ):
         return None
     origin = Origin.model_validate(config.origin.model_dump())
     route = plan_route(
