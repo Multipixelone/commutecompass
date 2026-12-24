@@ -9,12 +9,15 @@ import io
 import json
 import logging
 import pickle
+import re
 import socket
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
+from time import process_time
 from typing import Any
 
 import httpx
@@ -46,7 +49,7 @@ _at = datetime.fromisoformat
 _NOW = _at("2026-12-21T16:42:00Z")
 _DAY = WakingDay(_at("2026-12-21T09:00:00Z"), _at("2026-12-22T09:00:00Z"))
 _OWN = CalendarSpec(id="Owner@example.com", name="Own")
-_TEAM = CalendarSpec(id="team@example.com", name="Team")
+_TEAM = CalendarSpec(id="team@example.com", name="SENTINEL Team")
 _LINK = "https://www.google.com/calendar/event?eid=U0VOVElORUw"
 _PRIVATE = ("SENTINEL", "sentinel-guest", "U0VOVElORUw", "owner@example.com")
 _ABSENT = "0" * 64
@@ -123,11 +126,12 @@ def test_details_are_served_only_by_id_and_only_for_the_current_context(
     caplog.set_level(logging.DEBUG)
     if traveling:
         set_travel(config, "America/Chicago")
-    row = _row(location="SENTINEL Room", htmlLink=_LINK, attendees=[
+    secret = "https://example.zoom.us/j/1?pwd=SECRET"
+    row = _row(location=f"SENTINEL Room, {secret}", htmlLink=_LINK, attendees=[
         {"email": "owner@example.com", "displayName": "SENTINEL Self"},
         {"email": "sentinel-guest@example.com", "displayName": "SENTINEL Guest",
          "responseStatus": "accepted"},
-    ])
+    ], recurringEventId="SENTINELseries", description=f"<b>SENTINEL</b> notes<br>{secret}")
 
     def upstream(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
@@ -159,12 +163,16 @@ def test_details_are_served_only_by_id_and_only_for_the_current_context(
         assert status == 200
         document = json.loads(body)
         _validate(document)
+        assert b"SECRET" not in body and b"SENTINELseries" not in body
+        series_id = document.pop("series_id")
+        assert re.fullmatch("[0-9a-f]{64}", series_id) and series_id != _event_id(_TEAM)
         assert document == {
             "version": 1, "source": "commutecompass", "id": _event_id(_TEAM),
             "observed_at": "2026-12-21T16:42:00Z", "expires_at": "2026-12-21T16:45:00Z",
             "location": "SENTINEL Room", "calendar_link": _LINK,
             "guests": [{"email": "sentinel-guest@example.com", "name": "SENTINEL Guest",
                         "response_status": "accepted"}],
+            "calendar_name": "SENTINEL Team", "description": "SENTINEL notes",
         }
         assert _request(socket_path, target, "POST")[0] == 405
         assert _request(socket_path, f"/v1/events/{_ABSENT}")[0] == 404
@@ -179,7 +187,7 @@ def test_details_are_served_only_by_id_and_only_for_the_current_context(
         today.decode(), plan.decode(), caplog.text, output.out, output.err,
         repr(result), repr(result.details.events), repr(result.details.events[0].guests),
     ))
-    for private in _PRIVATE:
+    for private in (*_PRIVATE, "SECRET", series_id):
         assert private not in exposed
 
 
@@ -359,6 +367,156 @@ def test_guests_and_text_are_bounded() -> None:
 ])
 def test_only_google_calendar_event_links_survive(link: object, kept: bool) -> None:
     assert _document(_row(htmlLink=link))["calendar_link"] == (link if kept else None)
+
+
+def _collected(collector: DetailCollector) -> dict[str, EventDetails]:
+    details = collector.finish()
+    assert details is not None
+    return {item.occurrence_id: item for item in details.events}
+
+
+# Catches: an ID that changes with a session's time or text, that links two
+# calendars, or that a consumer could mistake for an occurrence.
+def test_series_id_identifies_one_series_on_one_calendar() -> None:
+    rows = [
+        _row("series_1", recurringEventId="series"),
+        _row("series_2", recurringEventId="series", summary="Edited", location="Elsewhere",
+             start={"dateTime": "2026-12-21T21:15:00Z"}, end={"dateTime": "2026-12-21T23:00:00Z"}),
+        _row("other_1", recurringEventId="other"), _row("series"),
+    ]
+    collector = DetailCollector()
+    for calendar in (_OWN, _TEAM):
+        _observe(collector, lambda _: {"items": rows}, calendar=calendar)
+    found = _collected(collector)
+    own, moved, other, one_off = (found[_event_id(_OWN, row["id"])].series_id for row in rows)
+    team = found[_event_id(_TEAM, "series_1")].series_id
+    assert own == moved is not None
+    assert one_off is None  # Even though its own ID equals the series' ID.
+    assert len({own, other, team}) == 3
+    assert not {own, other, team} & set(found)
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    (" \n ", None), ("Sample\r\n\tCalendar ", "Sample Calendar"), ("n" * 150, "n" * 100),
+])
+def test_calendar_name_is_one_bounded_line(name: str, expected: str | None) -> None:
+    collector = DetailCollector()
+    calendar = CalendarSpec(id="team@example.com", name=name)
+    _observe(collector, lambda _: {"items": [_row()]}, calendar=calendar)
+    assert _collected(collector)[_event_id(calendar)].calendar_name == expected
+
+
+# Catches: cutting before cleaning, which can separate a secret from the label
+# or link that marks it, or leave the first half of one.
+@pytest.mark.parametrize("limit", [1_000, 2_000], ids=["location", "description"])
+@pytest.mark.parametrize("secret", [
+    "Passcode: SENTINEL", "Passcode:\nSENTINEL", "https://example.zoom.us/j/SENTINEL",
+    '<a href="https://example.zoom.us/j/SENTINEL">SENTINEL</a>',
+])
+def test_a_secret_across_a_length_limit_leaves_nothing_behind(limit: int, secret: str) -> None:
+    filler = "sample words\n" * 2_000
+    for start in range(limit - len(secret) - 2, limit + 2):
+        lead = filler[:start - 1] + "\n"
+        value = f"{lead}{secret}\n{filler[:2_600]}"  # Fills the space the secret leaves.
+        document = _document(_row(description=value, location=value))
+        for field, maximum in (("description", 2_000), ("location", 1_000)):
+            text = document[field]
+            assert maximum - 20 < len(text) <= maximum
+            assert set(text.split()) <= {"sample", "words", *_prefixes("sample"), *_prefixes("words")}
+
+
+# The same at the input limit. Everything before it is itself removed, so that
+# whatever the cut leaves would be inside the shorter output.
+@pytest.mark.parametrize("secret", ["Passcode: SENTINEL", "https://example.zoom.us/j/SENTINEL"])
+def test_a_secret_across_the_input_limit_leaves_nothing_behind(secret: str) -> None:
+    link = "https://example.zoom.us/j/1\n"
+    for start in range(20_000 - len(secret) - 1, 20_001):
+        lead = (link * 1_000)[:start - 1 - start % len(link)]
+        lead = lead[:lead.rindex("\n") + 1]
+        lead += "https://example.zoom.us/j/" + "1" * (start - len(lead) - 27) + "\n"
+        assert len(lead) == start
+        document = _document(_row(description=f"{lead}{secret}\nEnd", location=f"{lead}{secret}\nEnd"))
+        assert document["description"] is document["location"] is None
+
+
+def _prefixes(word: str) -> list[str]:
+    return [word[:end] for end in range(1, len(word))]
+
+
+# Catches: the served, cleaned location replacing the one planning resolves.
+def test_planning_receives_the_original_location() -> None:
+    raw = "https://example.zoom.us/j/1, 200 Example St"
+    planned: list[str | None] = []
+    collector = DetailCollector()
+    observe_calendar(
+        _OWN, _DAY, timedelta(), fetch_page=lambda *_: {"items": [_row(location=raw)]},
+        plan=lambda event: planned.append(event.location_raw), clock=lambda: _NOW, details=collector,
+    )
+    assert planned == [raw]
+    assert _collected(collector)[_event_id(_OWN)].location == "200 Example St"
+
+
+# Catches: unbounded cleaning work, or running out costing more than the text.
+def test_text_beyond_the_cleaning_budget_is_null_but_the_event_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("commutecompass.today.details.MAX_CLEANED_CHARS", 100)
+    rows = [_row(str(number), location="l" * 20, description="d" * 40, htmlLink=_LINK)
+            for number in range(3)]
+    collector = DetailCollector()
+    source = _observe(collector, lambda _: {"items": rows})
+    found = _collected(collector)
+    events = [found[_event_id(_OWN, str(number))] for number in range(3)]
+    assert [(item.location, item.description) for item in events] == [
+        ("l" * 20, "d" * 40), ("l" * 20, None), (None, None),
+    ]
+    assert all(item.calendar_link == _LINK for item in events)
+    assert len(source.commitments) == 3
+
+
+# Catches: a budget counted in characters that grow when normalized (U+FDFA
+# becomes 18). The worker is killed after 25 s, which loses the whole schedule.
+def test_a_full_budget_of_expanding_text_leaves_time_for_the_schedule() -> None:
+    collector = DetailCollector()
+    rows = [_row(str(number), description="\ufdfa" * 8_192) for number in range(25)]
+    started = process_time()
+    for number in range(10):  # 2,048,000 characters, checked in steps to fail early.
+        calendar = CalendarSpec(id=f"calendar{number}@example.com", name="Sample")
+        assert len(_observe(collector, lambda _: {"items": rows}, calendar=calendar).commitments) == 25
+        assert process_time() - started < today_service.COLLECT_TIMEOUT / 2
+
+
+# Catches: a cleaner bug failing the whole collection, or quoting private text.
+def test_a_cleaning_failure_only_loses_that_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def fail(value: str) -> str:
+        raise RuntimeError(value)
+
+    monkeypatch.setattr("commutecompass.today.details.clean_description", fail)
+    monkeypatch.setattr("commutecompass.today.details.clean_location", fail)
+    document = _document(_row(description="SENTINEL", location="SENTINEL", htmlLink=_LINK))
+    assert document["description"] is document["location"] is None
+    assert document["calendar_link"] == _LINK
+    assert "SENTINEL" not in caplog.text
+
+
+# Catches: descriptions costing guests and locations, or being dropped entirely
+# when shortening them is enough.
+@pytest.mark.parametrize(("location_chars", "kept"), [(1_000, 500), (4_800, 0)],
+                         ids=["shortened", "dropped"])
+def test_oversized_worker_result_gives_up_descriptions_first(location_chars: int, kept: int) -> None:
+    events = tuple(EventDetails(
+        f"{number:064x}", _NOW, _NOW, f"{number:04}" + "l" * (location_chars - 4), None,
+        (Guest(f"guest{number}@example.com"),), description=f"{number:04}" + "é" * 1_996,
+    ) for number in range(400))
+    result = today_service.Collection((), AlarmEvidence(), details=CollectedDetails(events, True))
+    assert len(pickle.dumps(result)) > today_service._MAX_RESULT  # The case is real.
+    handed_off = today_service._read_worker_result(io.BytesIO(today_service._worker_payload(result)))
+    assert handed_off.details is not None and handed_off.details.complete
+    assert handed_off.details.events == tuple(
+        replace(item, description=(item.description or "")[:kept] or None) for item in events
+    )
 
 
 # Catches: large optional details costing Today its whole timeline.

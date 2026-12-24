@@ -4,16 +4,28 @@ Kept apart from ``SourceObservation`` so that no Today or plan projection can
 pick these fields up. Values have no repr, to keep them out of tracebacks.
 """
 
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from hashlib import sha256
+from time import monotonic
+
+from commutecompass.models import CalendarSpec
+
+from .invitation import clean_description, clean_location, cleaning_cost
 
 MAX_GUESTS = 50
 MAX_LOCATION_CHARS = 1_000
+MAX_DESCRIPTION_CHARS = 2_000
 MAX_NAME_CHARS = 100
 MAX_EMAIL_CHARS = 254
 MAX_LINK_CHARS = 2_048
+# Cleaning is paid for out of the collector's deadline, so bound it overall:
+# by decoded characters, and by time in case some text is unexpectedly slow.
+MAX_CLEANED_CHARS = 2_000_000
+MAX_CLEANING_SECONDS = 3.0
 
 _RESPONSES = frozenset({"needsAction", "declined", "tentative", "accepted"})
 _EMAIL = re.compile(r"[!-?A-~]+@[!-?A-~]+")
@@ -39,6 +51,9 @@ class EventDetails:
     location: str | None = None
     calendar_link: str | None = None
     guests: tuple[Guest, ...] = ()
+    series_id: str | None = None
+    calendar_name: str | None = None
+    description: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -51,10 +66,21 @@ def _encodable(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def _location(value: object) -> str | None:
+def _location(value: str) -> str | None:
+    text = clean_location(value)[:MAX_LOCATION_CHARS]
+    return _encodable(text) if text.strip() else None
+
+
+def _description(value: str) -> str | None:
+    return clean_description(value)[:MAX_DESCRIPTION_CHARS].rstrip() or None
+
+
+def _series_id(calendar_id: str, value: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
-    return _encodable(value[:MAX_LOCATION_CHARS])
+    # Occurrence IDs hash a two-item list, so the two can never share an input.
+    identity = json.dumps(["series", calendar_id, value], separators=(",", ":"))
+    return sha256(identity.encode("utf-8")).hexdigest()
 
 
 def _link(value: object) -> str | None:
@@ -99,6 +125,21 @@ class DetailCollector:
         self._own_addresses: set[str] = set()
         self._complete = True
         self._unread = False
+        self._text_budget = MAX_CLEANED_CHARS
+        self._seconds_left = MAX_CLEANING_SECONDS
+
+    def _cleaned(self, clean: Callable[[str], str | None], value: object) -> str | None:
+        """Cleaned text, or None once this collection has spent enough on cleaning."""
+        if not isinstance(value, str) or self._text_budget < 0 or self._seconds_left <= 0:
+            return None
+        started = monotonic()
+        try:
+            self._text_budget -= cleaning_cost(value)
+            return clean(value) if self._text_budget >= 0 else None
+        except Exception:  # noqa: BLE001 - optional text must not cost the schedule
+            return None
+        finally:
+            self._seconds_left -= monotonic() - started
 
     def saw_page(self, calendar_id: str, page: Mapping[str, object]) -> None:
         # Google's ``self`` flag names the calendar holding the copy, so on a
@@ -132,13 +173,16 @@ class DetailCollector:
         self._complete = False
 
     def add(
-        self, occurrence_id: str, item: Mapping[str, object], observed: datetime, expires: datetime,
+        self, occurrence_id: str, calendar: CalendarSpec, item: Mapping[str, object],
+        observed: datetime, expires: datetime,
     ) -> None:
         self._details.append(EventDetails(
-            occurrence_id, observed, expires, _location(item.get("location")),
+            occurrence_id, observed, expires, self._cleaned(_location, item.get("location")),
             _link(item.get("htmlLink")),
             # Room to drop the user's own addresses once every calendar is read.
             _guests(item.get("attendees"), 2 * MAX_GUESTS),
+            _series_id(calendar.id, item.get("recurringEventId")), _name(calendar.name),
+            self._cleaned(_description, item.get("description")),
         ))
 
     def finish(self) -> CollectedDetails | None:
@@ -151,6 +195,14 @@ class DetailCollector:
             )[:MAX_GUESTS])
             for item in self._details
         ), self._complete)
+
+
+def shorten_descriptions(details: CollectedDetails, limit: int) -> CollectedDetails:
+    """Cut the already cleaned descriptions to ``limit`` characters; 0 drops them."""
+    return replace(details, events=tuple(
+        replace(item, description=(item.description or "")[:limit].rstrip() or None)
+        for item in details.events
+    ))
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -191,4 +243,7 @@ def event_document(details: EventDetails, expires_at: datetime) -> dict[str, obj
             {"email": guest.email, "name": guest.name, "response_status": guest.response_status}
             for guest in details.guests
         ],
+        "series_id": details.series_id,
+        "calendar_name": details.calendar_name,
+        "description": details.description,
     }

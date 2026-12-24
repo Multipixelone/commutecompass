@@ -26,7 +26,7 @@ from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
 from .calendar import Timing, commitment_id, observe_calendar
-from .details import CollectedDetails, DetailCollector
+from .details import CollectedDetails, DetailCollector, shorten_descriptions
 from .evidence import TTL, AlarmEvidence, as_utc
 from .ha import observe_alarm
 from .http import TodayServer
@@ -256,6 +256,11 @@ def _read_worker_result(output: BinaryIO) -> Collection:
 def _worker_payload(result: Collection) -> bytes:
     """Serialize for the parent; optional details may not cost the whole result."""
     payload = pickle.dumps(result)
+    for limit in (500, 0):  # Descriptions are the largest and least essential part.
+        if len(payload) <= _MAX_RESULT or result.details is None:
+            break
+        result = replace(result, details=shorten_descriptions(result.details, limit))
+        payload = pickle.dumps(result)
     if len(payload) > _MAX_RESULT and result.details is not None:
         payload = pickle.dumps(replace(result, details=None))
     if len(payload) > _MAX_RESULT:

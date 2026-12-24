@@ -208,7 +208,9 @@ def observe_calendar(
             events[event.id] = event, label, _return_confirmed(item)
             if details is not None:
                 records[event.id] = {
-                    key: item.get(key) for key in ("location", "htmlLink", "attendees")
+                    key: item.get(key) for key in (
+                        "location", "htmlLink", "attendees", "recurringEventId", "description",
+                    )
                 }
         token = page.get("nextPageToken")
         if token is None:
@@ -269,7 +271,7 @@ def observe_calendar(
             ))
     if details is not None:
         for event, _, _ in ordered:
-            details.add(commitment_id(event), records[event.id], observed, expires)
+            details.add(commitment_id(event), calendar, records[event.id], observed, expires)
     return SourceObservation(
         calendar.id, observed, expires, commitments=tuple(commitments),
         covered_day=day if complete else None,

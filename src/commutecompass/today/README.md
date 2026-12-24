@@ -99,11 +99,18 @@ Phone remains unknown without independently attributable acknowledgement.
   "calendar_link": "https://www.google.com/calendar/event?eid=c3ludGhldGlj",
   "guests": [
     {"email": "guest@example.com", "name": "Sample Guest", "response_status": "accepted"}
-  ]
+  ],
+  "series_id": "5d41402abc4b2a76b9719d911017c5925d41402abc4b2a76b9719d911017c592",
+  "calendar_name": "Sample Calendar",
+  "description": "Bring the sample notes.\n- Review the agenda"
 }
 ```
 
-- `location` is the calendar's own text, up to 1,000 characters. `calendar_link` is null unless it is an https Google Calendar event URL. Guest `name` and `response_status` can be null.
+- `series_id` is the same for every session of a recurring event on one calendar, including moved or edited sessions, and null for a one-off event. It does not contain Google's ID. Changing "this and following events" in Google can start a new series.
+- `calendar_name` is the configured name, up to 100 characters.
+- `description` is plain text, up to 2,000 characters. It can be shortened or null if a collection holds an unusually large amount of text or cleaning it takes more than three seconds, and `location` can then be null too.
+- **Meeting access details are removed from `description` and `location` on a best-effort basis.** This covers join links, meeting IDs, passcodes and dial-in details. Lines that might hold a credential are dropped whole, so ordinary text is sometimes lost, including an email address whose name part is a number of nine or more digits. An unusually written code can remain. Treat both fields as private. Planning still uses the original location.
+- `location` is otherwise the calendar's own text, up to 1,000 characters. `calendar_link` is null unless it is an https Google Calendar event URL. Guest `name` and `response_status` can be null.
 - `guests` leaves out rooms, calendars and you, and stops at 50 without saying so. You are recognized by Google's `self` marker, by the ID of an enabled calendar you own, and by addresses marked `self` on such a calendar, which also covers one configured as `primary`. Your address can still appear on another calendar's events if your main calendar is not enabled, if it is configured as `primary` and has no marked event in the current window, or if you were invited at an address not seen there. If someone gave you owner access to their own calendar, they are left out too.
 - **404** means every calendar was fully read and no current event has that ID. **503** means it cannot tell: details are missing or expired, or a calendar was only partly read. If any enabled calendar could not be read at all, every event returns 503, because your own address may be unknown and could be listed as a guest. One unusable item does not have that effect: known events are still served. Retry after a 503.
 - Details come from the calendar pages already fetched for Today and last at most three minutes. A request never contacts Google. They pass from the collector in anonymous memory, never a file, and are not in the other endpoints, logs or errors.

@@ -5,7 +5,7 @@
   "description": "Private details of one calendar occurrence, served on request over the Today Unix socket. Do not log, cache past expires_at, or forward to a phone or browser.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "source", "id", "observed_at", "expires_at", "location", "calendar_link", "guests"],
+  "required": ["version", "source", "id", "observed_at", "expires_at", "location", "calendar_link", "guests", "series_id", "calendar_name", "description"],
   "properties": {
     "version": { "const": 1 },
     "source": { "const": "commutecompass" },
@@ -13,7 +13,7 @@
     "observed_at": { "$ref": "#/$defs/instant" },
     "expires_at": { "$ref": "#/$defs/instant" },
     "location": {
-      "description": "Calendar text as entered, cut at the length limit.",
+      "description": "Calendar text, cut at the length limit, with meeting access details removed on a best-effort basis.",
       "type": ["string", "null"], "minLength": 1, "maxLength": 1000
     },
     "calendar_link": {
@@ -34,6 +34,18 @@
           "response_status": { "enum": ["needsAction", "declined", "tentative", "accepted", null] }
         }
       }
+    },
+    "series_id": {
+      "description": "Opaque and shared by every session of a recurring event on one calendar. Null for a one-off event.",
+      "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"
+    },
+    "calendar_name": {
+      "description": "The configured calendar name on one line.",
+      "type": ["string", "null"], "minLength": 1, "maxLength": 100
+    },
+    "description": {
+      "description": "Plain text; newline is the only control character. Meeting links, codes and dial-in details are removed on a best-effort basis, so some may remain. May be shortened or null when a collection is very large.",
+      "type": ["string", "null"], "minLength": 1, "maxLength": 2000
     }
   },
   "$defs": {
