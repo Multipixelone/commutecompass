@@ -13,7 +13,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryFile
 from threading import Event
 from time import monotonic
 from typing import BinaryIO
@@ -27,6 +26,7 @@ from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
 from .calendar import Timing, commitment_id, observe_calendar
+from .details import CollectedDetails, DetailCollector
 from .evidence import TTL, AlarmEvidence, as_utc
 from .ha import observe_alarm
 from .http import TodayServer
@@ -54,6 +54,8 @@ class Collection:
     # The travel state this evidence was collected under. None only for
     # injected/legacy results; it then matches the initial home state only.
     context: SnapshotContext | None = None
+    # Private; only for GET /v1/events. None means unavailable, not "no events".
+    details: CollectedDetails | None = None
 
 
 _LEGACY_CONTEXT = SnapshotContext(ZONE, "", traveling=False, rearm_pending=False)
@@ -114,6 +116,7 @@ def collect(
     skip_alarm = context is not None and (context.traveling or context.rearm_pending)
     day = waking_day(_clock(), zone)
     records: list[SourceObservation] = []
+    details = DetailCollector()
     with httpx.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
         alarm = AlarmEvidence() if skip_alarm else _collect_alarm(client, config)
         try:
@@ -130,13 +133,14 @@ def collect(
         if not access:
             records.extend(SourceObservation(cal.id, None, None) for cal in calendars)
         elif traveling:
-            records.extend(_observe_calendars(client, access, calendars, day))
+            records.extend(_observe_calendars(client, access, calendars, day, details))
         else:
             with observe_planning(Path(config.paths.db_path), _clock) as planning:
                 for calendar in calendars:
                     records.append(observe_calendar(
                         calendar, day, leads.get(calendar.id),
                         fetch_page=_page_fetcher(client, access, calendar), clock=_clock,
+                        details=details,
                         plan=lambda event: observe_timing(event, config, venues, _clock,
                                                           planning=planning)
                         if venues is not None and planning is not None else None,
@@ -158,7 +162,7 @@ def collect(
         return Collection(
             tuple(SourceObservation(cal.id, None, None) for cal in calendars), alarm, context,
         )
-    return Collection(tuple(records), alarm, context)
+    return Collection(tuple(records), alarm, context, details.finish())
 
 
 def _page_fetcher(
@@ -199,6 +203,7 @@ def _travel_timing(observed: datetime) -> Callable[[CalendarEvent], Timing]:
 
 def _observe_calendars(
     client: httpx.Client, access: str, calendars: list[CalendarSpec], day: WakingDay,
+    details: DetailCollector,
 ) -> list[SourceObservation]:
     """Calendar-only evidence while traveling: no planning, venues or prep lookahead.
 
@@ -209,7 +214,7 @@ def _observe_calendars(
     return [
         observe_calendar(
             calendar, day, timedelta(), fetch_page=_page_fetcher(client, access, calendar),
-            plan=_travel_timing(as_utc(_clock())), clock=_clock,
+            plan=_travel_timing(as_utc(_clock())), clock=_clock, details=details,
         )
         for calendar in calendars
     ]
@@ -229,6 +234,9 @@ class _EvidenceReader(pickle.Unpickler):
             or module == "commutecompass.today.projection" and name in {
                 "Commitment", "SourceObservation", "WakingDay",
             }
+            or module == "commutecompass.today.details" and name in {
+                "CollectedDetails", "EventDetails", "Guest",
+            }
             or module == "commutecompass.today.snapshot" and name == "SnapshotContext"
         ):
             return super().find_class(module, name)
@@ -245,6 +253,16 @@ def _read_worker_result(output: BinaryIO) -> Collection:
     return result
 
 
+def _worker_payload(result: Collection) -> bytes:
+    """Serialize for the parent; optional details may not cost the whole result."""
+    payload = pickle.dumps(result)
+    if len(payload) > _MAX_RESULT and result.details is not None:
+        payload = pickle.dumps(replace(result, details=None))
+    if len(payload) > _MAX_RESULT:
+        raise ValueError("Today collector result exceeds limit")
+    return payload
+
+
 def _worker_command(*arguments: str) -> list[str]:
     launcher = os.environ.get("COMMUTECOMPASS_TODAY_EXECUTABLE")
     if launcher is not None:
@@ -257,7 +275,9 @@ def _worker_command(*arguments: str) -> list[str]:
 def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
     deadline = monotonic() + COLLECT_TIMEOUT
     command = _worker_command("--worker", "--config", args.config)
-    with TemporaryFile() as output, subprocess.Popen(
+    # Anonymous memory, not a temporary file: event details must not reach disk.
+    memory = os.memfd_create("commutecompass-today")
+    with os.fdopen(memory, "w+b") as output, subprocess.Popen(
         command, stdout=output, stderr=subprocess.DEVNULL, start_new_session=True,
     ) as worker:
         try:
@@ -385,6 +405,7 @@ def _run(
                 store.publish(
                     context.timezone, result.sources, alarm=result.alarm,
                     weather_forecast=forecast, advice_forecast=hourly, context=collected,
+                    details=result.details,
                 )
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
@@ -432,9 +453,7 @@ def main() -> int:
         if args.worker:
             # Tag evidence with the state it was collected under; the parent
             # rejects it if the travel generation changed meanwhile.
-            payload = pickle.dumps(collect(config, leads, travel_context(config)))
-            if len(payload) > _MAX_RESULT:
-                raise ValueError("Today collector result exceeds limit")
+            payload = _worker_payload(collect(config, leads, travel_context(config)))
             sys.stdout.buffer.write(payload)
         else:
             _run(args, config, sleep_goal_minutes=sleep_goal_minutes, weather_policy=weather_policy)

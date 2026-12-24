@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import cast
 
+from .details import CollectedDetails, PublishedDetails, event_document, publishable
 from .evidence import AlarmEvidence, as_utc
 from .plan import (
     MAX_REVISION,
@@ -62,6 +63,10 @@ def _plan_fingerprint(document: dict[str, object]) -> bytes:
     ).encode("utf-8")
 
 
+class UnknownEvent(LookupError):
+    """The current collection holds no event with the requested ID."""
+
+
 @dataclass(frozen=True, slots=True)
 class PublishedSnapshot:
     body: bytes
@@ -97,6 +102,7 @@ class SnapshotStore:
         self._current: PublishedSnapshot | None = None
         self._current_plan: PublishedSnapshot | None = None
         self._current_plan_fingerprint: bytes | None = None
+        self._current_details: PublishedDetails | None = None
         self._revision_store = RevisionStore(revision_state_path)
 
     def _sync_context(self) -> SnapshotContext | None:
@@ -108,6 +114,7 @@ class SnapshotStore:
             self._current = None
             self._current_plan = None
             self._current_plan_fingerprint = None
+            self._current_details = None
         return context
 
     def current_context(self) -> SnapshotContext | None:
@@ -125,8 +132,12 @@ class SnapshotStore:
         self, timezone: str, sources: Sequence[SourceObservation], *,
         alarm: AlarmEvidence | None = None, weather_forecast: Forecast | None = None,
         advice_forecast: Forecast | None = None, context: SnapshotContext | None = None,
+        details: CollectedDetails | None = None,
     ) -> PublishedSnapshot:
-        """Project, validate and atomically install; weather cannot block the base."""
+        """Project, validate and atomically install; weather cannot block the base.
+
+        ``details`` stay out of every projection; only ``read_event`` returns them.
+        """
         if context is not None:
             if timezone != context.timezone:
                 raise ValueError("Today snapshot timezone does not match its context")
@@ -245,6 +256,13 @@ class SnapshotStore:
                 except Exception:  # noqa: BLE001 - preserve base and earlier enrichments
                     _logger.warning("Today %s omitted from snapshot", name)
         snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry), context)
+        event_details: PublishedDetails | None = None
+        if details is not None:
+            event_details = publishable(
+                details,
+                {item.occurrence_id for source in today_sources for item in source.commitments},
+                (snapshot.expires_at, *(source.expires_at for source in sources)),
+            )
         with self._lock:
             if self._read_context is not None:
                 current_context = self._sync_context()
@@ -275,6 +293,7 @@ class SnapshotStore:
                 self._current_plan = plan_snapshot
                 self._current_plan_fingerprint = fingerprint
             self._current = snapshot
+            self._current_details = event_details
         return snapshot
 
     def read(self) -> PublishedSnapshot | None:
@@ -298,3 +317,26 @@ class SnapshotStore:
         if snapshot is not None and snapshot.observed_at <= self._now() < snapshot.expires_at:
             return snapshot
         return None
+
+    def read_event(self, occurrence_id: str) -> bytes | None:
+        """Return one event's private details, or None while they are unavailable.
+
+        Raises ``UnknownEvent`` only if every calendar was fully read and none of the
+        current events has this ID. Reads never fetch or extend an expiry.
+        """
+        with self._lock:
+            if self._current is not None:
+                self._sync_context()
+            snapshot, details = self._current, self._current_details
+        now = self._now()
+        if snapshot is None or details is None or not snapshot.observed_at <= now < snapshot.expires_at:
+            return None
+        found = details.by_id.get(occurrence_id)
+        if found is None:
+            if details.known_until is None or now >= details.known_until:
+                return None
+            raise UnknownEvent
+        expires_at = min(found.expires_at, snapshot.expires_at)
+        if not found.observed_at <= now < expires_at:
+            return None
+        return _body(event_document(found, expires_at))

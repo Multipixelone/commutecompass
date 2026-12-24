@@ -58,7 +58,8 @@ Verified cancelled and all-day items are excluded, as in the planner. A verified
 empty calendar still needs an attestation. Commitment labels use the current
 calendar title, capped at 80 characters and cleaned up for one-line display.
 Blank or missing titles are omitted. IDs are opaque and stable; calendar
-descriptions and locations are not exported as separate fields.
+descriptions and locations are not exported here. Locations and guests are
+available only [on request](#event-details-on-request).
 
 Timing prefers the current commute plan and its matching prep/leave reminders
 (remote needs only prep), including plans that already account for HA origin,
@@ -82,6 +83,32 @@ reported `unknown` for the skip helper. Legacy deadlines are omitted.
 Playback comes from the independently fresh checked advisory daemon status
 when it is already enabled; a heartbeat or ring mode alone is not proof.
 Phone remains unknown without independently attributable acknowledgement.
+
+### Event details on request
+
+`GET /v1/events/<id>` on the same socket returns private details of one event, using a commitment `id` from `/v1/today` or `/v1/plan`. It is meant for Commonplace's enrichment worker on the same host, not a phone or browser. [`event.schema.json`](event.schema.json) defines the document:
+
+```json
+{
+  "version": 1,
+  "source": "commutecompass",
+  "id": "0f4c1a4e5b0d3c7b9a8f6e5d4c3b2a190f4c1a4e5b0d3c7b9a8f6e5d4c3b2a19",
+  "observed_at": "2026-12-21T16:42:00Z",
+  "expires_at": "2026-12-21T16:45:00Z",
+  "location": "200 Example St",
+  "calendar_link": "https://www.google.com/calendar/event?eid=c3ludGhldGlj",
+  "guests": [
+    {"email": "guest@example.com", "name": "Sample Guest", "response_status": "accepted"}
+  ]
+}
+```
+
+- `location` is the calendar's own text, up to 1,000 characters. `calendar_link` is null unless it is an https Google Calendar event URL. Guest `name` and `response_status` can be null.
+- `guests` leaves out rooms, calendars and you, and stops at 50 without saying so. You are recognized by Google's `self` marker, by the ID of an enabled calendar you own, and by addresses marked `self` on such a calendar, which also covers one configured as `primary`. Your address can still appear on another calendar's events if your main calendar is not enabled, if it is configured as `primary` and has no marked event in the current window, or if you were invited at an address not seen there. If someone gave you owner access to their own calendar, they are left out too.
+- **404** means every calendar was fully read and no current event has that ID. **503** means it cannot tell: details are missing or expired, or a calendar was only partly read. If any enabled calendar could not be read at all, every event returns 503, because your own address may be unknown and could be listed as a guest. One unusable item does not have that effect: known events are still served. Retry after a 503.
+- Details come from the calendar pages already fetched for Today and last at most three minutes. A request never contacts Google. They pass from the collector in anonymous memory, never a file, and are not in the other endpoints, logs or errors.
+
+**Access.** Anyone who can open the socket can read these details: the service user and, if set, every member of `readerGroup`. Check who is in that group before upgrading; it previously exposed only titles and times. A proxy must not forward `/v1/events/`.
 
 ### Travel mode
 

@@ -14,7 +14,7 @@ from time import monotonic
 from types import TracebackType
 from typing import Self
 
-from .snapshot import SnapshotStore
+from .snapshot import SnapshotStore, UnknownEvent
 
 MAX_HEADER_BYTES = 8_192  # includes request line and final CRLF CRLF
 MAX_HANDLERS = 8
@@ -32,6 +32,7 @@ _TOKEN = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _PATH = re.compile(rb"/(?:[a-zA-Z0-9._~!$&'()*+,;=:@/-]|%[a-fA-F0-9]{2})*")
 _VALUE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*")
 _BAD_LINE_ENDING = re.compile(rb"(?<!\r)\n|\r[^\n]")
+_EVENT_PATH = re.compile(rb"/v1/events/([0-9a-f]{64})")
 _HOST = re.compile(rb"(?:[a-zA-Z0-9._-]+|\[([a-fA-F0-9:.]+)\])(?::[0-9]{1,5})?")
 
 
@@ -118,16 +119,23 @@ def _serve(conn: socket.socket, deadline: float, store: SnapshotStore) -> None:
         status, body = 400, _ERROR
     else:
         status, body = 404, _ERROR
-        if path in (b"/v1/today", b"/v1/plan"):
+        event = _EVENT_PATH.fullmatch(path)
+        if event is not None or path in (b"/v1/today", b"/v1/plan"):
             if method != b"GET":
                 status = 405
             else:
                 try:
-                    snapshot = store.read() if path == b"/v1/today" else store.read_plan()
+                    if event is not None:
+                        content = store.read_event(event[1].decode("ascii"))
+                    else:
+                        snapshot = store.read() if path == b"/v1/today" else store.read_plan()
+                        content = snapshot.body if snapshot is not None else None
+                    status, body = (503, _ERROR) if content is None else (200, content)
+                except UnknownEvent:
+                    pass  # Remains 404.
                 except Exception:  # noqa: BLE001 - the injected clock may raise any exception
                     # No source, clock or internal exception details on the wire.
-                    snapshot = None
-                status, body = (503, _ERROR) if snapshot is None else (200, snapshot.body)
+                    status = 503
     _send(conn, deadline, status, body)
 
 

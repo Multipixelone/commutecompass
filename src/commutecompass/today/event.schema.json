@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:commutecompass:event-details:v1",
+  "title": "CommuteCompass event details v1",
+  "description": "Private details of one calendar occurrence, served on request over the Today Unix socket. Do not log, cache past expires_at, or forward to a phone or browser.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "source", "id", "observed_at", "expires_at", "location", "calendar_link", "guests"],
+  "properties": {
+    "version": { "const": 1 },
+    "source": { "const": "commutecompass" },
+    "id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "observed_at": { "$ref": "#/$defs/instant" },
+    "expires_at": { "$ref": "#/$defs/instant" },
+    "location": {
+      "description": "Calendar text as entered, cut at the length limit.",
+      "type": ["string", "null"], "minLength": 1, "maxLength": 1000
+    },
+    "calendar_link": {
+      "type": ["string", "null"], "maxLength": 2048,
+      "pattern": "^https://(www|calendar)\\.google\\.com/calendar/([A-Za-z0-9_-]+/)*event\\?"
+    },
+    "guests": {
+      "description": "Excludes the user, rooms and calendars. At most the first 50; longer lists are cut without a marker.",
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email", "name", "response_status"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+          "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 100 },
+          "response_status": { "enum": ["needsAction", "declined", "tentative", "accepted", null] }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "instant": { "type": "string", "format": "date-time", "pattern": "Z$" }
+  }
+}

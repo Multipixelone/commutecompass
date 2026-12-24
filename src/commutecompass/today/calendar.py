@@ -13,6 +13,7 @@ from commutecompass.calendar_client import CalendarClient, _is_virtual_only
 from commutecompass.config import CalendarSpec
 from commutecompass.models import Event
 
+from .details import DetailCollector
 from .evidence import TTL, as_utc
 from .projection import Commitment, SourceObservation, WakingDay
 
@@ -129,8 +130,13 @@ def observe_calendar(
     calendar: CalendarSpec, day: WakingDay, max_prep_lead: timedelta | None, *,
     fetch_page: Callable[[datetime, datetime, str | None], object],
     plan: Callable[[Event], Timing | None], clock: Callable[[], datetime],
+    details: DetailCollector | None = None,
 ) -> SourceObservation:
-    """Fetch all pages within bounds or downgrade; provider records never go on wire."""
+    """Fetch all pages within bounds or downgrade; provider records never go on wire.
+
+    ``details`` separately receives the private fields of the returned
+    commitments; they are never part of the observation itself.
+    """
     observed = as_utc(clock())
     expires = observed + TTL
     horizon = query_end(day, max_prep_lead)
@@ -139,8 +145,9 @@ def observe_calendar(
     ceiling = horizon.replace(microsecond=0)
     if ceiling < horizon:
         ceiling += timedelta(seconds=1)
-    complete = max_prep_lead is not None
+    complete = True
     events: dict[str, tuple[Event, str | None, bool]] = {}
+    records: dict[str, Mapping[str, object]] = {}
     cancelled: set[str] = set()
     conflicted: set[str] = set()
     observed_ids: Counter[str] = Counter()
@@ -162,6 +169,8 @@ def observe_calendar(
             complete = False
             break
         got_page = True
+        if details is not None:
+            details.saw_page(calendar.id, page)
         items = cast(list[object], raw_items)
         if count + len(items) > MAX_EVENTS:
             complete = False
@@ -197,6 +206,10 @@ def observe_calendar(
             if event.display_title_override or item.get("summary") is not None:
                 label = _display_label(event.display_title)
             events[event.id] = event, label, _return_confirmed(item)
+            if details is not None:
+                records[event.id] = {
+                    key: item.get(key) for key in ("location", "htmlLink", "attendees")
+                }
         token = page.get("nextPageToken")
         if token is None:
             break
@@ -208,7 +221,12 @@ def observe_calendar(
     else:
         complete = False
 
+    if details is not None and not complete:
+        details.saw_gap()
+    complete = complete and max_prep_lead is not None
     if not got_page:
+        if details is not None:
+            details.saw_unread_calendar()
         return SourceObservation(calendar.id, None, None)
 
     commitments: list[Commitment] = []
@@ -249,6 +267,9 @@ def observe_calendar(
             commitments.append(Commitment(
                 commitment_id(event), as_utc(event.start), as_utc(event.end), label=label,
             ))
+    if details is not None:
+        for event, _, _ in ordered:
+            details.add(commitment_id(event), records[event.id], observed, expires)
     return SourceObservation(
         calendar.id, observed, expires, commitments=tuple(commitments),
         covered_day=day if complete else None,
