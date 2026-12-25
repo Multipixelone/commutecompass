@@ -86,7 +86,7 @@ Phone remains unknown without independently attributable acknowledgement.
 
 ### Event details on request
 
-`GET /v1/events/<id>` on the same socket returns private details of one event, using a commitment `id` from `/v1/today` or `/v1/plan`. It is meant for Commonplace's enrichment worker on the same host, not a phone or browser. [`event.schema.json`](event.schema.json) defines the document:
+`GET /v1/events/<id>` on the same socket returns private details of one event, using a commitment `id` from `/v1/today` or `/v1/plan`. Event details may be forwarded to the user's own devices over an authorized channel. [`event.schema.json`](event.schema.json) defines the document:
 
 ```json
 {
@@ -115,7 +115,7 @@ Phone remains unknown without independently attributable acknowledgement.
 - **404** means every calendar was fully read and no current event has that ID. **503** means it cannot tell: details are missing or expired, or a calendar was only partly read. If any enabled calendar could not be read at all, every event returns 503, because your own address may be unknown and could be listed as a guest. One unusable item does not have that effect: known events are still served. Retry after a 503.
 - Details come from the calendar pages already fetched for Today and last at most three minutes. A request never contacts Google. They pass from the collector in anonymous memory, never a file, and are not in the other endpoints, logs or errors.
 
-**Access.** Anyone who can open the socket can read these details: the service user and, if set, every member of `readerGroup`. Check who is in that group before upgrading; it previously exposed only titles and times. A proxy must not forward `/v1/events/`.
+**Access.** Anyone who can open the socket can read these details: the service user and, if set, every member of `readerGroup`. Check who is in that group before upgrading; it previously exposed only titles and times. Each consumer forwards the fields its feature uses. Do not log event details, keep them past `expires_at`, or send them to third parties.
 
 ### Travel mode
 

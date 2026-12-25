@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:commutecompass:event-details:v1",
   "title": "CommuteCompass event details v1",
-  "description": "Private details of one calendar occurrence, served on request over the Today Unix socket. Do not log, cache past expires_at, or forward to a phone or browser.",
+  "description": "Private details of one calendar occurrence, served on request over the Today Unix socket. May be forwarded to the user's own devices. Do not log it, keep it past expires_at, or send it to third parties.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "source", "id", "observed_at", "expires_at", "location", "calendar_link", "guests", "series_id", "calendar_name", "description"],
