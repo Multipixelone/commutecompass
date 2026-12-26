@@ -331,7 +331,7 @@ in {
     };
 
     today = {
-      enable = lib.mkEnableOption "the read-only CommuteCompass Today Unix-socket service";
+      enable = lib.mkEnableOption "the CommuteCompass Today Unix-socket service";
       socketPath = lib.mkOption {
         type = lib.types.str;
         default = "/run/commutecompass/today.sock";
@@ -343,6 +343,8 @@ in {
         description = ''
           Existing group allowed to connect (socket mode 0660 instead of 0600).
           Use a dedicated group; this does not grant access to the main service's credentials.
+          Members can read the schedule and event details. If today.blocks_calendar_id is
+          set in config.toml, they can also create events on that one calendar.
         '';
       };
     };
@@ -455,7 +457,7 @@ in {
     systemd.services."commutecompass-tomorrow" = withPlaces (mkPlainService "tomorrow" "commutecompass tomorrow-alarm push");
 
     systemd.services."commutecompass-today" = lib.mkIf cfg.today.enable {
-      description = "CommuteCompass Today read-only snapshot service";
+      description = "CommuteCompass Today service";
       wantedBy = [ "multi-user.target" ];
       inherit (serviceDefaults) after wants;
       serviceConfig = todayService // placesBind // lib.optionalAttrs (placesEnv != []) {

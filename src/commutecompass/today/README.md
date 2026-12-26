@@ -72,7 +72,7 @@ supported inputs. A conflicted, missing or retired generation, approximation,
 active adjustment, or failed read can leave timing unknown and coverage partial.
 
 The collector makes calendar and HA reads only in a bounded background process.
-Credential refresh is in memory; no real OAuth state, SQLite state, caches, HA
+It writes nothing; only [creating a block](#create-blocks) does. Credential refresh is in memory; no real OAuth state, SQLite state, caches, HA
 helpers, alarms or notifications are written. Planned alarms require a fresh
 exact HA selection, coherent with its exact helper, or a fresh v1 schedule with
 no ambiguous nap/skip. A successful live legacy read can verify an unchanged
@@ -83,6 +83,59 @@ reported `unknown` for the skip helper. Legacy deadlines are omitted.
 Playback comes from the independently fresh checked advisory daemon status
 when it is already enabled; a heartbeat or ring mode alone is not proof.
 Phone remains unknown without independently attributable acknowledgement.
+
+### Flexible blocks
+
+To show time set aside for chosen activities, name one more calendar:
+
+```toml
+[today]
+blocks_calendar_id = "blocks@example.test"
+```
+
+Do not list it under `[[calendars]]`, even disabled: Today refuses to start if the ID is blank or in both places. Showing blocks needs no new permission.
+
+Timed events on it appear as `timeline.flexible_blocks`, each with `id`, `label` (up to 80 characters, or null), `start_at` and `end_at`:
+
+- They overlap the waking day and are sorted by start, then ID. Only the first 32 are kept. All-day and cancelled events are left out.
+- Blocks are not commitments. They never change availability, free time, sleep, alarms, journeys, notifications, location questions, `/v1/plan` or `revision`, and `/v1/events/<id>` does not serve them. The same applies in travel mode.
+- `[]` means none were found. The field is missing if blocks are not configured, the timeline is unavailable, or the read failed, was incomplete or took longer than four seconds. The rest of Today is unaffected.
+- `timeline.expires_at` applies to blocks too. If the block evidence would expire sooner, the field is left out.
+
+### Create blocks
+
+`POST /v1/blocks` adds one block to that calendar. It is the only request that changes anything; every `GET` stays free of side effects.
+
+Set it up once, as the service user with its config and environment. With the NixOS skill wrapper:
+
+1. Run `commutecompass-skill oauth` in a desktop session on the host and allow both permissions. The browser must run on that host.
+2. Run `commutecompass-skill blocks-calendar create`. Use `--timezone` if New York is wrong.
+3. Put the printed ID in the private config as `today.blocks_calendar_id` and deploy it.
+4. Restart `commutecompass-today`.
+
+Until then the route answers 503 and everything else works. Use the calendar the command creates: Google refuses writes to one made by hand. Keep the same OAuth client, since the permission covers only calendars that client created.
+
+The command refuses if an ID is configured or a "Flexible blocks" calendar is in your Google calendar list. After a lost reply, wait a minute and run it again. It cannot detect a calendar that was removed from the list, had both its name and description changed, belongs to another account, or is too new to be listed.
+
+```json
+{
+  "request_id": "0123456789abcdef0123456789abcdef",
+  "title": "Synthetic album",
+  "start_at": "2026-12-25T17:00:00Z",
+  "end_at": "2026-12-25T17:45:00Z",
+  "timezone": "America/New_York"
+}
+```
+
+- Send exactly these fields as UTF-8 JSON, up to 4,096 bytes, with `Content-Length` and no transfer encoding. The title is one line of up to 200 characters. Times are whole UTC seconds. The start must be within five minutes of the server clock, and the length 5 minutes to 4 hours.
+- **200** returns `version`, `id`, `label` (the full title), `start_at`, `end_at` and `timezone`. `id` matches the block's `id` in `/v1/today`.
+- **400** `invalid_request`: a field or the framing is wrong. **409** `conflict`: that `request_id` belongs to a different or deleted event. **503** `unavailable`: not set up, over a limit, or Google did not confirm it.
+- A 503 can hide a success. Retry with the same `request_id`; it never makes a second block.
+- The reply comes within 9.5 seconds of connecting, so wait at least 10. Reads keep their two-second limit.
+- Limits apply across all callers: two writes at once, 20 new blocks and 60 attempts in any hour. Retries of an existing block count only as attempts. Restarting the service resets the hourly counts.
+- A new block asks Today to read again early, at least 10 seconds after the previous read began. The reply does not wait for it.
+
+**Access.** The socket does not authenticate callers. The service user and every member of `readerGroup` can create blocks. They cannot edit or delete events or write to another calendar through it.
 
 ### Event details on request
 
@@ -161,8 +214,9 @@ not confirmation that someone has arrived home.
 
 ## Synthetic Python API
 
-The service validates against a byte-for-byte copy of Commonplace
-`contracts/commutecompass/v1/today.schema.json`, pinned by SHA-256 in `schema.py`. Tests can use `today.schema.document_validator()` or supply their
+The service validates against its own copy of Commonplace
+`contracts/commutecompass/v1/today.schema.json`, pinned by SHA-256 in `schema.py`. This copy also
+checks `flexible_blocks`; Commonplace checks that field separately. Tests can use `today.schema.document_validator()` or supply their
 own trusted validator. Importing the package starts no service.
 
 ```python

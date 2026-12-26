@@ -13,6 +13,7 @@ from .evidence import AlarmEvidence, alarm_document, as_utc
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, sleep_opportunity, validate_sleep_goal_minutes
 
 _TTL = timedelta(seconds=180)
+MAX_FLEXIBLE_BLOCKS = 32
 MAX_REVISION = 9_007_199_254_740_991
 _ZONE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.+-]*(?:/[A-Za-z_][A-Za-z0-9_.+-]*)*")
 
@@ -66,6 +67,27 @@ class SourceObservation:
     commitments: tuple[Commitment, ...] = ()
     covered_day: WakingDay | None = None
     cancelled_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FlexibleBlock:
+    """Time set aside for a chosen activity. Not a commitment; nothing plans around it."""
+
+    occurrence_id: str
+    start_at: datetime
+    end_at: datetime
+    _: KW_ONLY
+    label: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BlocksObservation:
+    """One complete read of the blocks calendar for ``covered_day``; empty means none."""
+
+    observed_at: datetime
+    expires_at: datetime
+    covered_day: WakingDay
+    blocks: tuple[FlexibleBlock, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,16 +270,57 @@ def _timeline(
     }, sleep_spans, trailing_start
 
 
+def _flexible_blocks(
+    now: datetime, day: WakingDay, timeline_expires_at: object, observation: BlocksObservation,
+) -> list[dict[str, object]] | None:
+    """Wire blocks, or None if the evidence cannot last as long as the timeline.
+
+    The timeline's expiry is the only deadline readers have for blocks. Blocks may
+    not shorten it, so evidence that would run out sooner is omitted instead.
+    """
+    if not isinstance(timeline_expires_at, str):
+        return None
+    try:
+        observed = as_utc(observation.observed_at)
+        expires = min(as_utc(observation.expires_at), observed + _TTL)
+        if (
+            not observed <= now < expires or observation.covered_day != day
+            or expires < datetime.fromisoformat(timeline_expires_at)
+        ):
+            return None
+        rows: dict[str, tuple[datetime, datetime, str | None]] = {}
+        for block in observation.blocks:
+            start, end = as_utc(block.start_at), as_utc(block.end_at)
+            if (
+                not isinstance(block.occurrence_id, str) or not block.occurrence_id
+                or (block.label is not None and not isinstance(block.label, str))
+                or end <= start or block.occurrence_id in rows
+            ):
+                return None
+            rows[block.occurrence_id] = start, end, block.label
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None  # Optional evidence cannot invalidate the timeline.
+    ordered = sorted(
+        (start, key, end, label) for key, (start, end, label) in rows.items()
+        if end > day.start and start < day.end
+    )
+    return [
+        {"id": key, "label": label, "start_at": _timestamp(start), "end_at": _timestamp(end)}
+        for start, key, end, label in ordered[:MAX_FLEXIBLE_BLOCKS]
+    ]
+
+
 def project_today(
     now: datetime, timezone: str, sources: Sequence[SourceObservation], *,
     alarm: AlarmEvidence | None = None, sleep_goal_minutes: int = DEFAULT_SLEEP_GOAL_MINUTES,
-    revision: int | None = None,
+    revision: int | None = None, blocks: BlocksObservation | None = None,
 ) -> dict[str, object]:
     """Assemble a v1 document without consulting a clock or upstream source.
 
     ``now`` is the UTC assembly instant (other aware input instants are
     normalized to UTC). Root expiry never renews branch deadlines. Sleep
     opportunity inherits the root, planned alarm and timeline deadlines.
+    ``blocks`` only ever adds ``timeline.flexible_blocks``; nothing else reads it.
     """
     if revision is not None and (type(revision) is not int or not 1 <= revision <= MAX_REVISION):
         raise ValueError("invalid revision")
@@ -306,4 +369,8 @@ def project_today(
             timeline["trailing_interval"] = {
                 "start": _timestamp(trailing_start), "end": _timestamp(end), "boundary": boundary,
             }
+    if blocks is not None:
+        flexible = _flexible_blocks(now, day, timeline["expires_at"], blocks)
+        if flexible is not None:
+            timeline["flexible_blocks"] = flexible
     return document

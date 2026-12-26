@@ -18,7 +18,7 @@ def read_json(path: Path) -> Any:
     return decode_json(payload)
 
 
-def decode_json(payload: bytes | bytearray) -> Any:
+def decode_json(payload: str | bytes | bytearray) -> Any:
     def strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
         for key, value in pairs:

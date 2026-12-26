@@ -1,4 +1,4 @@
-"""Load the exact Commonplace Today v1 schema packaged with the producer."""
+"""Load the pinned Today v1 schema packaged with the producer."""
 
 import hashlib
 import json
@@ -7,7 +7,7 @@ from importlib.resources import files
 
 from jsonschema import Draft202012Validator
 
-SCHEMA_SHA256 = "5a5f769eca100c1292f37a4751cd43b835d8a213a0a9bd11c3e19748a83c72b6"
+SCHEMA_SHA256 = "264db4053eb8b6472aba99d54cf64360eb035fd9cd34db281c7479c8859c5e5c"
 
 
 def document_validator() -> Callable[[dict[str, object]], None]:

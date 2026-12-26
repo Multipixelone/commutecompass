@@ -151,6 +151,13 @@ commutecompass --config examples/config.toml tomorrow --dry-run
      NYC timer) rebuilds `paths.gtfs_db_path` from the supplemented feed,
      falling back to the regular feed.  See `docs/realtime-identity-bridge.md`.
 
+9. **Google scopes**
+   - `calendar_client.SCOPES` is only for a new sign-in. Load and refresh saved
+     tokens with the scopes stored in them, or none: naming an ungranted scope
+     can fail the refresh and stop schedules and alarms.
+   - `today/block_writer.py` is the only code that writes calendar events, and only
+     to `today.blocks_calendar_id`. Never add that ID to `config.calendars`.
+
 ## Code style expectations
 
 - Python: type hints required; keep mypy strict-compatible.

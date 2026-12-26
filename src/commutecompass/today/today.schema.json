@@ -77,14 +77,21 @@
             "before_id": false
           }
         },
-        "usable_intervals": { "type": "array", "items": { "$ref": "#/$defs/usableInterval" } }
+        "usable_intervals": { "type": "array", "items": { "$ref": "#/$defs/usableInterval" } },
+        "flexible_blocks": {
+          "type": "array",
+          "description": "Time set aside for chosen activities. Not commitments: they never change the rest of the timeline. Omitted when not configured or not fully read; empty when there are none.",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/flexibleBlock" }
+        }
       },
       "allOf": [
         {
           "if": { "properties": { "availability": { "const": "unavailable" } } },
           "then": {
             "$ref": "#/$defs/absentFreshness",
-            "properties": { "commitments": { "maxItems": 0 } }
+            "properties": { "commitments": { "maxItems": 0 }, "flexible_blocks": false }
           },
           "else": { "$ref": "#/$defs/presentFreshness" }
         },
@@ -142,6 +149,17 @@
           }
         ]
       }
+    },
+    "flexibleBlock": {
+      "type": "object",
+      "required": ["id", "label", "start_at", "end_at"],
+      "properties": {
+        "id": { "$ref": "#/$defs/opaqueId" },
+        "label": { "type": ["string", "null"] },
+        "start_at": { "$ref": "#/$defs/timestamp" },
+        "end_at": { "$ref": "#/$defs/timestamp" }
+      },
+      "additionalProperties": false
     },
     "usableInterval": {
       "type": "object",

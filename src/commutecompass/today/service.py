@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import monotonic
 from typing import BinaryIO
 from urllib.parse import quote
@@ -21,17 +21,20 @@ from urllib.parse import quote
 import httpx
 
 from commutecompass.config import CalendarSpec, Config, load_config
+from commutecompass.http_logging import sensitive_http_logging
 from commutecompass.models import Event as CalendarEvent
 from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
+from .block_writer import BlockWriter
+from .blocks import observe_blocks
 from .calendar import Timing, commitment_id, observe_calendar
 from .details import CollectedDetails, DetailCollector, shorten_descriptions
 from .evidence import TTL, AlarmEvidence, as_utc
 from .ha import observe_alarm
 from .http import TodayServer
 from .planning import observe_planning, observe_timing
-from .projection import Commitment, SourceObservation, WakingDay, waking_day
+from .projection import BlocksObservation, Commitment, SourceObservation, WakingDay, waking_day
 from .schema import document_validator
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES, validate_sleep_goal_minutes
 from .snapshot import SnapshotContext, SnapshotStore
@@ -41,8 +44,14 @@ from .weather_fetch import WeatherRefresh, write_weather_response
 
 ZONE = "America/New_York"
 COLLECT_TIMEOUT = 25.0
+# Blocks are read last, within what is left of the collector's time limit. The
+# margin before COLLECT_TIMEOUT covers worker startup and the handoff.
+BLOCKS_TIMEOUT = 4.0
+BLOCKS_CUTOFF = 18.0
 REFRESH_INTERVAL = 30.0
 CONTEXT_POLL_INTERVAL = 2.0
+# Least time between collection starts when a new block asks for an early one.
+EARLY_REFRESH_SPACING = 10.0
 MAX_SOURCES = 32
 _MAX_RESULT = 2_000_000
 
@@ -56,6 +65,8 @@ class Collection:
     context: SnapshotContext | None = None
     # Private; only for GET /v1/events. None means unavailable, not "no events".
     details: CollectedDetails | None = None
+    # None means not configured or not fully read; empty means there are none.
+    blocks: BlocksObservation | None = None
 
 
 _LEGACY_CONTEXT = SnapshotContext(ZONE, "", traveling=False, rearm_pending=False)
@@ -99,6 +110,7 @@ def _collect_alarm(client: httpx.Client, config: Config) -> AlarmEvidence:
 
 def collect(
     config: Config, leads: dict[str, timedelta], context: SnapshotContext | None = None,
+    *, blocks_calendar_id: str | None = None,
 ) -> Collection:
     """Read current sources once, without initializing or mutating them.
 
@@ -106,7 +118,12 @@ def collect(
     planning snapshot or prep lookahead; each calendar attests a zero prep
     lead and uses event bounds as timing. A pending home rearm also skips HA
     alarm evidence.
+
+    The blocks calendar is read last and separately in either mode. It never
+    joins ``calendars``, and losing it only leaves ``blocks`` as None.
     """
+    started = monotonic()
+    blocks_calendar = _blocks_calendar(blocks_calendar_id, config)
     calendars = [cal for cal in config.calendars if cal.enabled]
     ids = [cal.id for cal in calendars]
     if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
@@ -162,7 +179,54 @@ def collect(
         return Collection(
             tuple(SourceObservation(cal.id, None, None) for cal in calendars), alarm, context,
         )
-    return Collection(tuple(records), alarm, context, details.finish())
+    blocks = None
+    # Without any calendar evidence there is no timeline to show blocks in.
+    if blocks_calendar is not None and any(item.observed_at is not None for item in records):
+        budget = min(BLOCKS_TIMEOUT, BLOCKS_CUTOFF - (monotonic() - started))
+        blocks = _collect_blocks(access, blocks_calendar, day, budget)
+    return Collection(tuple(records), alarm, context, details.finish(), blocks)
+
+
+def _blocks_calendar(calendar_id: str | None, config: Config) -> CalendarSpec | None:
+    """The blocks calendar, kept out of ``config.calendars`` so nothing plans it."""
+    if calendar_id is None:
+        return None
+    key = calendar_id.casefold()
+    if not key or key != key.strip() or any(cal.id.strip().casefold() == key for cal in config.calendars):
+        raise ValueError("invalid Today blocks calendar")
+    return CalendarSpec(id=calendar_id, name="Flexible blocks")
+
+
+def _collect_blocks(
+    access: str, calendar: CalendarSpec, day: WakingDay, budget: float,
+) -> BlocksObservation | None:
+    """Read blocks within ``budget`` seconds or give up on them alone.
+
+    HTTP timeouts bound single operations, not a slow name lookup or a trickled
+    body, so wait on a daemon thread that cannot hold up the worker's exit.
+    """
+    if budget <= 0:
+        return None
+    result: list[BlocksObservation | None] = []
+
+    def read() -> None:
+        try:
+            with sensitive_http_logging(), httpx.Client(
+                timeout=3.0, trust_env=False, follow_redirects=False,
+            ) as client:
+                result.append(observe_blocks(
+                    calendar, day, fetch_page=_page_fetcher(client, access, calendar), clock=_clock,
+                ))
+        except Exception:  # noqa: BLE001 - optional evidence; the timeline stands without it
+            return
+
+    try:
+        reader = Thread(target=read, name="today-blocks", daemon=True)
+        reader.start()
+        reader.join(budget)
+    except RuntimeError:  # No thread available.
+        return None
+    return result[0] if result else None
 
 
 def _page_fetcher(
@@ -232,7 +296,8 @@ class _EvidenceReader(pickle.Unpickler):
                 "WakeTargetObservation",
             }
             or module == "commutecompass.today.projection" and name in {
-                "Commitment", "SourceObservation", "WakingDay",
+                "BlocksObservation", "Commitment", "FlexibleBlock", "SourceObservation",
+                "WakingDay",
             }
             or module == "commutecompass.today.details" and name in {
                 "CollectedDetails", "EventDetails", "Guest",
@@ -262,7 +327,10 @@ def _worker_payload(result: Collection) -> bytes:
         result = replace(result, details=shorten_descriptions(result.details, limit))
         payload = pickle.dumps(result)
     if len(payload) > _MAX_RESULT and result.details is not None:
-        payload = pickle.dumps(replace(result, details=None))
+        result = replace(result, details=None)
+        payload = pickle.dumps(result)
+    if len(payload) > _MAX_RESULT and result.blocks is not None:
+        payload = pickle.dumps(replace(result, blocks=None))
     if len(payload) > _MAX_RESULT:
         raise ValueError("Today collector result exceeds limit")
     return payload
@@ -311,15 +379,29 @@ def _parse_leads(path: Path) -> tuple[dict[str, timedelta], int]:
     return leads, goal
 
 
-def _read_today_settings(
-    path: Path, *, include_weather: bool = True,
-) -> tuple[dict[str, timedelta], int, WeatherPolicy | None]:
+def _today_table(path: Path) -> dict[str, object]:
     with path.open("rb") as stream:
         raw = tomllib.load(stream).get("today", {})
     if not isinstance(raw, dict) or set(raw) - {
-        "max_prep_lead_seconds", "sleep_goal_minutes", "weather_advice",
+        "blocks_calendar_id", "max_prep_lead_seconds", "sleep_goal_minutes", "weather_advice",
     }:
         raise ValueError("invalid Today configuration")
+    return raw
+
+
+def _read_blocks_calendar_id(path: Path) -> str | None:
+    value = _today_table(path).get("blocks_calendar_id")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("invalid Today blocks calendar")
+    return value
+
+
+def _read_today_settings(
+    path: Path, *, include_weather: bool = True,
+) -> tuple[dict[str, timedelta], int, WeatherPolicy | None]:
+    raw = _today_table(path)
     goal = validate_sleep_goal_minutes(raw.get("sleep_goal_minutes", DEFAULT_SLEEP_GOAL_MINUTES))
     settings = raw.get("max_prep_lead_seconds", {})
     if not isinstance(settings, dict):
@@ -340,7 +422,7 @@ def _read_today_settings(
 
 def _run(
     args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int,
-    weather_policy: WeatherPolicy | None = None,
+    weather_policy: WeatherPolicy | None = None, blocks_calendar_id: str | None = None,
 ) -> None:
     revision_state = getattr(args, "revision_state", None)
     store = SnapshotStore(
@@ -377,10 +459,24 @@ def _run(
         if current is not None:
             current.close()
 
+    block_created = Event()
+    socket_path = Path(args.socket_path)
+    blocks_calendar = _blocks_calendar(blocks_calendar_id, config)
+    if blocks_calendar is None:
+        server = TodayServer(socket_path, store, reader_gid=reader_gid)
+    else:
+        server = TodayServer(socket_path, store, reader_gid=reader_gid, blocks=BlockWriter(
+            blocks_calendar, Path(config.paths.oauth_token_path), clock=_clock,
+            created=block_created.set,
+        ))
+
     with ExitStack() as resources:
-        resources.enter_context(TodayServer(Path(args.socket_path), store, reader_gid=reader_gid))
+        resources.enter_context(server)
         resources.callback(stop_weather)
         while not stopping.is_set():
+            started = monotonic()
+            # Cleared before reading, so a block created during the read asks again.
+            block_created.clear()
             # Also discards a cached snapshot from another mode or generation.
             context = store.current_context()
             try:
@@ -410,29 +506,37 @@ def _run(
                 store.publish(
                     context.timezone, result.sources, alarm=result.alarm,
                     weather_forecast=forecast, advice_forecast=hourly, context=collected,
-                    details=result.details,
+                    details=result.details, blocks=result.blocks,
                 )
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
-            _wait_for_refresh(store, context, stopping)
+            _wait_for_refresh(store, context, stopping, block_created, started)
 
 
 def _wait_for_refresh(
     store: SnapshotStore, context: SnapshotContext | None, stopping: Event,
+    block_created: Event, started: float,
 ) -> None:
-    """Wait the refresh interval, refreshing early when the travel state changes."""
+    """Wait the refresh interval, or less after a travel change or a new block.
+
+    Any number of new blocks bring one early refresh, at least
+    EARLY_REFRESH_SPACING after the last collection ``started``.
+    """
     deadline = monotonic() + REFRESH_INTERVAL
     while not stopping.is_set():
         if store.current_context() != context:
             return
-        remaining = deadline - monotonic()
+        now = monotonic()
+        if block_created.is_set() and now - started >= EARLY_REFRESH_SPACING:
+            return
+        remaining = deadline - now
         if remaining <= 0:
             return
         stopping.wait(min(CONTEXT_POLL_INTERVAL, remaining))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Serve read-only CommuteCompass Today v1")
+    parser = argparse.ArgumentParser(description="Serve CommuteCompass Today v1")
     parser.add_argument("--config", default="/etc/commutecompass/config.toml")
     parser.add_argument("--socket-path", default="/run/commutecompass/today.sock")
     parser.add_argument("--reader-group")
@@ -455,13 +559,20 @@ def main() -> int:
         ids = [cal.id for cal in config.calendars if cal.enabled]
         if len(ids) > MAX_SOURCES or len(ids) != len(set(ids)) or not set(leads) <= set(ids):
             raise ValueError("invalid Today source configuration")
+        blocks_calendar_id = _read_blocks_calendar_id(path)
+        _blocks_calendar(blocks_calendar_id, config)  # Refuse a bad setting at startup too.
         if args.worker:
             # Tag evidence with the state it was collected under; the parent
             # rejects it if the travel generation changed meanwhile.
-            payload = _worker_payload(collect(config, leads, travel_context(config)))
+            payload = _worker_payload(collect(
+                config, leads, travel_context(config), blocks_calendar_id=blocks_calendar_id,
+            ))
             sys.stdout.buffer.write(payload)
         else:
-            _run(args, config, sleep_goal_minutes=sleep_goal_minutes, weather_policy=weather_policy)
+            _run(
+                args, config, sleep_goal_minutes=sleep_goal_minutes, weather_policy=weather_policy,
+                blocks_calendar_id=blocks_calendar_id,
+            )
     except Exception:  # noqa: BLE001 - never log provider payloads, config values or secret paths
         print("Today service unavailable", file=sys.stderr)
         return 1

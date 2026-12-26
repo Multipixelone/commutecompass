@@ -2,12 +2,22 @@
 
 from .evidence import AlarmEvidence, PhoneObservation, PlannedObservation, PlaybackObservation
 from .http import TodayServer
-from .projection import Commitment, SourceObservation, WakingDay, project_today, waking_day
+from .projection import (
+    BlocksObservation,
+    Commitment,
+    FlexibleBlock,
+    SourceObservation,
+    WakingDay,
+    project_today,
+    waking_day,
+)
 from .snapshot import PublishedSnapshot, SnapshotStore
 
 __all__ = [
     "AlarmEvidence",
+    "BlocksObservation",
     "Commitment",
+    "FlexibleBlock",
     "PhoneObservation",
     "PlannedObservation",
     "PlaybackObservation",

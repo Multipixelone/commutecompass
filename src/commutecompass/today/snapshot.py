@@ -19,7 +19,7 @@ from .plan import (
     project_plan,
     validate_plan_document,
 )
-from .projection import SourceObservation, project_today, waking_day
+from .projection import BlocksObservation, SourceObservation, project_today, waking_day
 from .sleep import DEFAULT_SLEEP_GOAL_MINUTES
 from .weather import (
     Forecast,
@@ -132,11 +132,13 @@ class SnapshotStore:
         self, timezone: str, sources: Sequence[SourceObservation], *,
         alarm: AlarmEvidence | None = None, weather_forecast: Forecast | None = None,
         advice_forecast: Forecast | None = None, context: SnapshotContext | None = None,
-        details: CollectedDetails | None = None,
+        details: CollectedDetails | None = None, blocks: BlocksObservation | None = None,
     ) -> PublishedSnapshot:
         """Project, validate and atomically install; weather cannot block the base.
 
         ``details`` stay out of every projection; only ``read_event`` returns them.
+        ``blocks`` are left out of the plan and its fingerprint: a block is not
+        scheduled, so a change to one never advances the scheduling revision.
         """
         if context is not None:
             if timezone != context.timezone:
@@ -212,8 +214,11 @@ class SnapshotStore:
         document = project_today(
             observed_at, timezone, today_sources,
             alarm=alarm, sleep_goal_minutes=self._sleep_goal_minutes,
-            revision=target_revision,
+            revision=target_revision, blocks=blocks,
         )
+        # Added back last, so blocks cannot cost the timeline or an enrichment.
+        core_timeline = cast(dict[str, object], document["timeline"])
+        flexible_blocks = core_timeline.pop("flexible_blocks", None)
         raw_expiry = document["expires_at"]
         assert isinstance(raw_expiry, str)
         body = _body(document)
@@ -255,6 +260,16 @@ class SnapshotStore:
                         body = enriched
                 except Exception:  # noqa: BLE001 - preserve base and earlier enrichments
                     _logger.warning("Today %s omitted from snapshot", name)
+        if flexible_blocks is not None:
+            try:
+                enriched = _body({
+                    **document, "timeline": {**core_timeline, "flexible_blocks": flexible_blocks},
+                })
+                if len(enriched) <= MAX_BODY_BYTES:
+                    self._validate_document(json.loads(enriched))
+                    body = enriched
+            except Exception:  # noqa: BLE001 - preserve the timeline and enrichments
+                _logger.warning("Today flexible_blocks omitted from snapshot")
         snapshot = PublishedSnapshot(body, observed_at, datetime.fromisoformat(raw_expiry), context)
         event_details: PublishedDetails | None = None
         if details is not None:
