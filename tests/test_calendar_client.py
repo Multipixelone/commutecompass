@@ -9,8 +9,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
 import pytest
+import requests
+from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 
 from commutecompass.calendar_client import AuthError, CalendarClient, CalendarFetchError
 from commutecompass.format import format_prep_ping
@@ -241,6 +244,95 @@ def test_authorize_interactive_saves_token(
 
     mock_flow_instance.run_local_server.assert_called_once_with(port=0)
     assert token_path.exists()
+
+
+_READ = "https://www.googleapis.com/auth/calendar.readonly"
+_BLOCKS = "https://www.googleapis.com/auth/calendar.app.created"
+
+
+def _google_replies(monkeypatch: pytest.MonkeyPatch, **reply: object) -> list[dict[str, list[str]]]:
+    """Answer every token request offline; return the forms that were sent."""
+    forms: list[dict[str, list[str]]] = []
+
+    def send(_self: object, request: requests.PreparedRequest, **_: object) -> requests.Response:
+        assert request.url == "https://oauth2.googleapis.com/token"
+        body = request.body
+        assert isinstance(body, (bytes, str))
+        forms.append(parse_qs(body.decode() if isinstance(body, bytes) else body))
+        response = requests.Response()
+        response.status_code = 200
+        response.request = request
+        response._content = json.dumps({
+            "access_token": "synthetic-new", "expires_in": 3600, "token_type": "Bearer", **reply,
+        }).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return forms
+
+
+# Catches: naming a scope the saved token was never granted, which can fail the refresh
+# and stop schedules and alarms after an upgrade.
+@pytest.mark.parametrize("saved", [
+    {"scopes": [_READ]}, {"scopes": _READ}, {}, {"scopes": [_READ, _BLOCKS]},
+], ids=["read-only", "read-only-text", "no-saved-scopes", "both"])
+def test_saved_token_refreshes_with_only_its_own_scopes(
+    client_secret_json: str, token_path: Path, monkeypatch: pytest.MonkeyPatch,
+    saved: dict[str, object],
+) -> None:
+    fields = {"refresh_token": "synthetic-refresh", "client_id": "synthetic",
+              "client_secret": "synthetic", "token": "synthetic-old"}
+    expired = {"expiry": "2020-01-01T00:00:00Z"}
+    token_path.write_text(json.dumps({**fields, **saved, **expired}))
+    forms = _google_replies(monkeypatch)
+    granted = {_READ, _BLOCKS} if len(saved.get("scopes", "")) == 2 else {_READ}  # type: ignore[arg-type]
+    for _ in range(2):  # The second pass refreshes what the first one saved.
+        creds = CalendarClient(client_secret_json, token_path)._load_credentials()
+        assert creds.token == "synthetic-new"
+        stored = json.loads(token_path.read_text())
+        assert stored["refresh_token"] == "synthetic-refresh"
+        assert set(stored.get("scopes") or []) == (granted if saved else set())
+        token_path.write_text(json.dumps({**stored, **expired}))
+    assert len(forms) == 2
+    for form in forms:
+        assert set(" ".join(form.get("scope", [])).split()) == (granted if saved else set())
+
+
+# Catches: a sign-in that can no longer read calendars replacing one that can, or a
+# token recorded with permissions the user declined. Uses the real OAuth libraries,
+# which by default raise when Google grants less than was asked.
+@pytest.mark.parametrize(("reply", "recorded"), [
+    ({"scope": f"{_BLOCKS} {_READ}"}, {_READ, _BLOCKS}), ({}, {_READ, _BLOCKS}),
+    ({"scope": _READ}, {_READ}), ({"scope": _BLOCKS}, None),
+    ({"scope": f"{_READ} {_BLOCKS}", "refresh_token": None}, None),
+], ids=["both", "both-implied", "read-only", "no-read", "no-refresh-token"])
+def test_sign_in_records_granted_scopes_and_never_loses_read_access(
+    client_secret_json: str, token_path: Path, monkeypatch: pytest.MonkeyPatch,
+    reply: dict[str, object], recorded: set[str] | None,
+) -> None:
+    working = json.dumps({"refresh_token": "synthetic-old", "scopes": [_READ]})
+    token_path.write_text(working)
+    _google_replies(monkeypatch, **{"refresh_token": "synthetic-refresh", **reply})
+    asked: list[str] = []
+
+    def consent(flow: Any, port: int) -> Any:
+        asked.extend(flow.oauth2session.scope)
+        flow.redirect_uri = "http://localhost/"
+        flow.fetch_token(code="synthetic")
+        return flow.credentials
+
+    monkeypatch.setattr(InstalledAppFlow, "run_local_server", consent)
+    client = CalendarClient(client_secret_json, token_path)
+    if recorded is None:
+        with pytest.raises(AuthError):
+            client.authorize_interactive()
+        assert token_path.read_text() == working
+    else:
+        assert client.authorize_interactive() == (_BLOCKS in recorded)
+        stored = json.loads(token_path.read_text())
+        assert set(stored["scopes"]) == recorded
+        assert stored["refresh_token"] == "synthetic-refresh"
+    assert set(asked) == {_READ, _BLOCKS}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -612,6 +612,20 @@ class TestOauthCommand:
         assert result.exit_code == 0
 
 
+    def test_declined_calendar_access_is_a_config_error(
+        self, runner: CliRunner, minimal_toml: Path, env_block: None,
+    ) -> None:
+        from commutecompass.calendar_client import AuthError
+
+        with mock.patch(
+            "commutecompass.calendar_client.CalendarClient.authorize_interactive",
+            side_effect=AuthError("synthetic refusal"),
+        ):
+            result = runner.invoke(cli, ["--config", str(minimal_toml), "oauth"])
+        assert result.exit_code == 78
+        assert "synthetic refusal" in result.output and "Token saved" not in result.output
+
+
 @pytest.mark.parametrize("operation", ["pending_pings", "claim_ping_entry"])
 def test_poll_database_failure_exits_transient_without_heartbeat(
     runner: CliRunner, tmp_path: Path, operation: str,

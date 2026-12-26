@@ -8,7 +8,8 @@ import os
 import re
 import tempfile
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -113,8 +114,36 @@ def _recurring_id(item: dict[str, Any]) -> str | None:
 
 
 
-# Scopes for read-only calendar access
-SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
+READ_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
+# Covers only calendars this app creates, so every other calendar stays read-only.
+BLOCKS_SCOPE = "https://www.googleapis.com/auth/calendar.app.created"
+# What a new sign-in asks for. Never load or refresh a saved token with this:
+# Google can refuse a refresh that names a scope the token was not granted.
+SCOPES = [READ_SCOPE, BLOCKS_SCOPE]
+
+
+@contextmanager
+def _partial_consent() -> Iterator[None]:
+    """Let oauthlib return a token with fewer scopes than requested, not raise."""
+    name = "OAUTHLIB_RELAX_TOKEN_SCOPE"
+    previous = os.environ.get(name)
+    os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = previous
+
+
+def _granted_scopes(creds: Credentials) -> list[str]:
+    granted = creds.granted_scopes
+    if isinstance(granted, str):
+        return granted.split()
+    if isinstance(granted, (list, tuple)):
+        return [str(scope) for scope in granted]
+    return list(SCOPES)  # OAuth omits the scope when it equals the request.
 
 
 class CalendarClient:
@@ -142,7 +171,8 @@ class CalendarClient:
                 raise TypeError("token must be a JSON object")
             creds = cast(
                 Credentials,
-                Credentials.from_authorized_user_info(creds_data, SCOPES),  # type: ignore[no-untyped-call]
+                # Uses the scopes saved with the token, or none.
+                Credentials.from_authorized_user_info(creds_data),  # type: ignore[no-untyped-call]
             )
         except (OSError, ValueError, TypeError) as exc:
             raise AuthError(
@@ -162,10 +192,17 @@ class CalendarClient:
 
         return creds
 
-    def _save_credentials(self, creds: Credentials) -> None:
-        """Atomically replace credentials using a private, synced temporary file."""
+    def _save_credentials(
+        self, creds: Credentials, *, scopes: Sequence[str] | None = None,
+    ) -> None:
+        """Atomically replace credentials using a private, synced temporary file.
+
+        ``scopes`` replaces the requested scopes google-auth would record.
+        """
         self.token_path.parent.mkdir(parents=True, exist_ok=True)
         creds_data = creds.to_json()  # type: ignore[no-untyped-call]
+        if scopes is not None:
+            creds_data = json.dumps({**json.loads(creds_data), "scopes": list(scopes)})
         temp_path: Path | None = None
         try:
             # NamedTemporaryFile creates mode 0600 from the outset, even with a
@@ -183,16 +220,28 @@ class CalendarClient:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
 
-    def authorize_interactive(self) -> None:
-        """For first-run `commutecompass oauth` — opens browser OAuth flow."""
+    def authorize_interactive(self) -> bool:
+        """For `commutecompass oauth` — opens browser OAuth flow.
+
+        Returns whether flexible blocks may be created. Raises AuthError, keeping
+        any saved token, if the new one could not read calendars.
+        """
         # client_secret_json is the raw JSON string content, not a file path
         client_config = json.loads(self.client_secret_json)
 
         flow = InstalledAppFlow.from_client_config(client_config, SCOPES)
-        creds = flow.run_local_server(port=0)
+        with _partial_consent():
+            creds = flow.run_local_server(port=0)
 
-        self._save_credentials(creds)
+        granted = _granted_scopes(creds)
+        if READ_SCOPE not in granted or not creds.refresh_token:
+            raise AuthError(
+                "Google did not grant lasting permission to read calendars, so nothing was "
+                "saved. Run `commutecompass oauth` again and allow viewing your calendars."
+            )
+        self._save_credentials(creds, scopes=granted)
         self._creds = creds
+        return BLOCKS_SCOPE in granted
 
     def _build_service(self) -> googleapiclient.discovery.Resource:
         """Build the Google Calendar API service object."""

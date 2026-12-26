@@ -355,7 +355,7 @@ def oauth(ctx: click.Context) -> None:
     config_path: Path = ctx.obj["config_path"]
     cfg = _load_config(config_path)
 
-    from commutecompass.calendar_client import CalendarClient
+    from commutecompass.calendar_client import AuthError, CalendarClient
 
     token_path = Path(cfg.paths.oauth_token_path)
     click.echo(f"Starting OAuth flow... Token will be saved to {token_path}")
@@ -365,8 +365,17 @@ def oauth(ctx: click.Context) -> None:
         client_secret_json=cfg.google_oauth_client_secret_json,
         token_path=token_path,
     )
-    client.authorize_interactive()
+    try:
+        can_create_blocks = client.authorize_interactive()
+    except AuthError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(EXIT_CONFIG)
     click.echo("OAuth authorization complete. Token saved.")
+    if not can_create_blocks:
+        click.echo(
+            "Flexible blocks cannot be created: that permission was not granted. "
+            "Everything else works. Run this command again to add it."
+        )
 
 
 # ─────────── init-db ──────────────────────────────────────────────────────────
