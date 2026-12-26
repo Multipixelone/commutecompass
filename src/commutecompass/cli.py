@@ -378,6 +378,54 @@ def oauth(ctx: click.Context) -> None:
         )
 
 
+# ─────────── blocks-calendar ──────────────────────────────────────────────────
+
+
+@cli.group(name="blocks-calendar")
+def blocks_calendar() -> None:
+    """Set up the separate calendar for flexible blocks."""
+
+
+@blocks_calendar.command(name="create")
+@click.option(
+    "--timezone", default="America/New_York", show_default=True,
+    help="IANA time zone of the new calendar.",
+)
+@click.pass_context
+def blocks_calendar_create(ctx: click.Context, timezone: str) -> None:
+    """Create the "Flexible blocks" calendar once and print its ID."""
+    import tomllib
+
+    from commutecompass.today.blocks_calendar import (
+        BlocksCalendarError,
+        create_blocks_calendar,
+    )
+    from commutecompass.today.service import _read_blocks_calendar_id
+
+    config_path: Path = ctx.obj["config_path"]
+    cfg = _load_config(config_path)
+    try:
+        configured = _read_blocks_calendar_id(config_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        click.echo("Error: the [today] settings are invalid.", err=True)
+        sys.exit(EXIT_CONFIG)
+    if configured is not None:
+        click.echo("Error: today.blocks_calendar_id is already set. Nothing created.", err=True)
+        sys.exit(EXIT_CONFIG)
+
+    def create() -> None:
+        try:
+            calendar_id = create_blocks_calendar(Path(cfg.paths.oauth_token_path), timezone)
+        except BlocksCalendarError as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(EXIT_TRANSIENT if exc.retry else EXIT_CONFIG)
+        click.echo("Calendar created. Add this to the private config, then restart Today:")
+        click.echo("[today]")
+        click.echo(f'blocks_calendar_id = "{calendar_id}"')
+
+    _run_with_job_lock(cfg, "blocks-calendar", create)
+
+
 # ─────────── init-db ──────────────────────────────────────────────────────────
 
 

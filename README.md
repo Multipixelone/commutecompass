@@ -15,6 +15,7 @@ A self-hosted [Python](https://www.python.org/) service that pulls events from G
 ## Commands
 
 - [`oauth`](./src/commutecompass/cli.py) — interactive Google Calendar OAuth setup
+- [`blocks-calendar create`](./src/commutecompass/today/README.md#create-blocks) — create the separate calendar for flexible blocks, once
 - [`init-db`](./src/commutecompass/store.py) — initialize the SQLite schema
 - [`refresh`](./src/commutecompass/jobs/morning.py) — after editing Google Calendar directly or through OpenClaw, run `commutecompass refresh` to reconcile this waking day’s plans and reminders without sending a digest. Includes next-day preparation due today. Today reads Google independently every 30 seconds.
 - [`morning`](./src/commutecompass/jobs/) — run the morning digest job
@@ -61,6 +62,12 @@ Naps remain separate. For a relative nap, use `alarm nap 30`; `alarm nap --until
 ## Configuration
 
 See [`examples/config.toml`](./examples/) and [`examples/env.example`](./examples/) for the full configuration schema. Architecture and implementation notes live in [`AGENTS.md`](./AGENTS.md).
+
+### Google permissions
+
+`commutecompass oauth` asks for two permissions: view your calendars, and manage calendars that CommuteCompass creates. The second is only for [flexible blocks](./src/commutecompass/today/README.md#create-blocks) and gives no write access to your other calendars.
+
+A token from before flexible blocks keeps working for schedules, reminders and alarms. Sign in again only if you want to create blocks; once is enough. If you decline the second permission, everything except creating blocks works. If you decline the first, the command saves nothing and keeps the current token.
 
 ### Place notes
 

@@ -249,6 +249,10 @@ unchanged until normal replanning; status never repairs state or infers an old
 buffer from current config. `plan-event.sh` delegates to the text-only `plan`
 command.
 
+## Flexible blocks
+
+Blocks are chosen and created in Obsidian, not from chat. They are not commitments: never plan, adjust or remind around them. Setup is for the operator, not chat: `commutecompass oauth` once to add the permission, then `commutecompass blocks-calendar create`. An older sign-in keeps working for everything else.
+
 ## Selectors
 
 Every event-scoped command (`plan-event`, `adjust`, `snooze`, `mute`,

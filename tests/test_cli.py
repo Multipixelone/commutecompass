@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -624,6 +626,123 @@ class TestOauthCommand:
             result = runner.invoke(cli, ["--config", str(minimal_toml), "oauth"])
         assert result.exit_code == 78
         assert "synthetic refusal" in result.output and "Token saved" not in result.output
+
+
+class _CalendarAccount:
+    """Synthetic Google account that pages its calendar list one calendar at a time."""
+
+    def __init__(self) -> None:
+        self.calendars: list[dict[str, Any]] = [{"id": "work@example.test", "summary": "Work"}]
+        self.created: list[dict[str, Any]] = []
+        self.create_reply = 200
+        self.list_reply = 200
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            return httpx.Response(200, json={"access_token": "SENTINEL-access"})
+        assert request.headers["Authorization"] == "Bearer SENTINEL-access"
+        if request.method == "GET":
+            assert request.url.path == "/calendar/v3/users/me/calendarList"
+            index = int(request.url.params.get("pageToken", 0))
+            page: dict[str, Any] = {"items": self.calendars[index:index + 1]}
+            if index + 1 < len(self.calendars):
+                page["nextPageToken"] = str(index + 1)
+            return httpx.Response(self.list_reply, json=page)
+        assert (request.method, request.url.path) == ("POST", "/calendar/v3/calendars")
+        if self.create_reply not in (400, 403):
+            self.created.append(json.loads(request.content))
+            self.calendars.append({"id": "blocks@example.test", **self.created[-1]})
+        return httpx.Response(self.create_reply, json=self.calendars[-1])
+
+
+class TestBlocksCalendarCreate:
+    @pytest.fixture
+    def account(self, monkeypatch: pytest.MonkeyPatch) -> _CalendarAccount:
+        account, client = _CalendarAccount(), httpx.Client
+        monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(
+            transport=httpx.MockTransport(account), **kwargs,
+        ))
+        return account
+
+    @pytest.fixture
+    def config_path(self, synthetic_config: Path, env_block: None) -> Path:
+        root = synthetic_config.parent
+        (root / "token.json").write_text(json.dumps({
+            "refresh_token": "SENTINEL-refresh", "client_id": "synthetic",
+            "client_secret": "SENTINEL-secret",
+            "scopes": ["https://www.googleapis.com/auth/calendar.readonly",
+                       "https://www.googleapis.com/auth/calendar.app.created"],
+        }))
+        synthetic_config.write_text(
+            synthetic_config.read_text()
+            .replace("synthetic-state.db", str(root / "state.db"))
+            .replace("synthetic-token.json", str(root / "token.json"))
+        )
+        return synthetic_config
+
+    def _create(self, runner: CliRunner, path: Path) -> Any:
+        return runner.invoke(cli, ["--config", str(path), "blocks-calendar", "create"])
+
+    def test_creates_one_calendar_and_prints_its_id(
+        self, runner: CliRunner, config_path: Path, account: _CalendarAccount,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        before = config_path.read_bytes()
+        result = self._create(runner, config_path)
+        assert result.exit_code == 0, result.output
+        assert 'blocks_calendar_id = "blocks@example.test"' in result.output
+        (created,) = account.created
+        assert (created["summary"], created["timeZone"]) == ("Flexible blocks", "America/New_York")
+        assert config_path.read_bytes() == before
+        assert "SENTINEL" not in result.output + caplog.text
+        assert "example.test" not in caplog.text
+
+    def test_refuses_when_already_configured(
+        self, runner: CliRunner, config_path: Path, account: _CalendarAccount,
+    ) -> None:
+        with config_path.open("a") as stream:
+            stream.write('[today]\nblocks_calendar_id = "other@example.test"\n')
+        assert self._create(runner, config_path).exit_code == 78
+        assert account.created == []
+
+    # Catches: a second calendar after a lost reply, including once the first was renamed
+    # and when it is not on the first page of the list.
+    @pytest.mark.parametrize("renamed", [False, True])
+    def test_run_again_after_a_lost_reply_finds_the_first_calendar(
+        self, runner: CliRunner, config_path: Path, account: _CalendarAccount, renamed: bool,
+    ) -> None:
+        account.create_reply = 500
+        assert self._create(runner, config_path).exit_code == 75
+        account.create_reply = 200
+        if renamed:
+            account.calendars[-1]["summary"] = "Renamed"
+        result = self._create(runner, config_path)
+        assert result.exit_code == 78
+        assert "blocks@example.test" in result.output  # The operator needs it to finish setup.
+        assert len(account.created) == 1
+
+    @pytest.mark.parametrize(("fault", "code"), [
+        ("read-only-token", 78), ("no-token", 78), ("refused", 78), ("unreadable-list", 75),
+    ])
+    def test_creates_nothing_without_permission_or_a_full_check(
+        self, runner: CliRunner, config_path: Path, account: _CalendarAccount, fault: str, code: int,
+    ) -> None:
+        token = config_path.parent / "token.json"
+        if fault == "read-only-token":
+            token.write_text(json.dumps({**json.loads(token.read_text()), "scopes": [
+                "https://www.googleapis.com/auth/calendar.readonly",
+            ]}))
+        elif fault == "no-token":
+            token.unlink()
+        elif fault == "refused":
+            account.create_reply = 403
+        else:
+            account.list_reply = 500
+        result = self._create(runner, config_path)
+        assert result.exit_code == code, result.output
+        assert "SENTINEL" not in result.output
+        assert account.created == []
 
 
 @pytest.mark.parametrize("operation", ["pending_pings", "claim_ping_entry"])
