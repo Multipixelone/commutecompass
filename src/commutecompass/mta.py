@@ -151,17 +151,12 @@ def _parse_alert(gtfs_alert: GtfsAlert, system: str, *, entity_id: str = "") -> 
         now = datetime.now(NYC_TZ)
         active_periods.append((now, None))
 
-    # Derive severity from GTFS-RT severity_level field
+    # Missing and unknown GTFS-RT severity levels default to informational.
     severity: Literal["INFO", "WARNING", "SEVERE"] = "INFO"
-    if gtfs_alert.HasField("severity_level"):
-        sev_val = gtfs_alert.severity_level
-        # Enum values: UNKNOWN=0, INFO=1, WARNING=2, SEVERE=3
-        if sev_val == 3:
-            severity = "SEVERE"
-        elif sev_val == 2:
-            severity = "WARNING"
-        elif sev_val == 1:
-            severity = "INFO"
+    if gtfs_alert.severity_level == GtfsAlert.SEVERE:
+        severity = "SEVERE"
+    elif gtfs_alert.severity_level == GtfsAlert.WARNING:
+        severity = "WARNING"
 
     # Extract header and description text (translated text proto)
     header = _extract_text(gtfs_alert.header_text) if gtfs_alert.HasField("header_text") else ""
@@ -220,7 +215,7 @@ def _parse_timestamp(seconds: int) -> datetime | None:
     try:
         dt = datetime.fromtimestamp(seconds, tz=NYC_TZ)
         return dt
-    except (OSError, OverflowError):
+    except (OSError, OverflowError, ValueError):
         return None
 
 

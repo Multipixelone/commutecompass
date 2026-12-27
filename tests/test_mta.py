@@ -314,6 +314,29 @@ class TestFetchAlerts:
         assert [alert.url for alert in alerts] == [None, expected_url, None]
         assert all(alert.affected_routes == {"C"} for alert in alerts)
 
+    def test_out_of_range_period_preserves_valid_period_and_neighbor(self) -> None:
+        from google.transit.gtfs_realtime_pb2 import FeedMessage
+
+        feed = FeedMessage()
+        feed.header.gtfs_realtime_version = "2.0"
+        for name in ("mixed", "invalid", "neighbor"):
+            entity = feed.entity.add(id=name)
+            entity.alert.informed_entity.add().route_id = "C"
+            entity.alert.header_text.translation.add().text = name
+            if name != "neighbor":
+                # Fits time_t but exceeds datetime's year range (ValueError).
+                entity.alert.active_period.add(start=1700000000, end=10**12)
+            if name != "invalid":
+                entity.alert.active_period.add(start=1700000000, end=1700003600)
+
+        client = MagicMock()
+        client.get.return_value.content = feed.SerializeToString()
+        alerts = _fetch_feed("https://example.com/subway.pb", "MTA Subway", client)
+        valid = (
+            datetime.fromtimestamp(1700000000, NYC_TZ), datetime.fromtimestamp(1700003600, NYC_TZ),
+        )
+        assert {a.header: a.active_periods for a in alerts} == {"mixed": [valid], "neighbor": [valid]}
+
     def test_distinct_alerts_same_route_and_time_get_distinct_ids(self) -> None:
         """Two different alerts on the same route/time must not collapse to one id.
 
@@ -889,6 +912,22 @@ class _StubLLM:
 
 
 class TestSelectActionableAlerts:
+    @pytest.mark.parametrize("severity", ["INFO", "WARNING", "SEVERE"])
+    def test_protobuf_severity_without_llm(self, severity: str) -> None:
+        from google.transit import gtfs_realtime_pb2 as gtfs
+
+        proto = gtfs.Alert(severity_level=gtfs.Alert.SeverityLevel.Value(severity))
+        proto.informed_entity.add().route_id = "C"
+        proto.header_text.translation.add().text = "Service update"
+        proto.active_period.add(start=1700000000)
+        alert = _parse_alert(proto, "MTA Subway")
+        assert alert is not None
+        assert alert.severity == severity
+
+        route = sample_route([subway_leg("C")])
+        selected = select_actionable_alerts([alert], route, route.depart_at)
+        assert selected == ([] if severity == "INFO" else [alert])
+
     def test_filters_non_commute_advisory(self) -> None:
         now = make_aware(datetime.now(NYC_TZ))
         route = sample_route([
