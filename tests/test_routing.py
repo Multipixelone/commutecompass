@@ -80,6 +80,19 @@ def test_transfer_count_single_train_is_zero() -> None:
     assert route.transfers == 0
 
 
+@pytest.mark.parametrize(("extra_walk", "expected_transfers"), [(179, 0), (181, 1)])
+def test_transfer_worth_three_minutes_walking(extra_walk: int, expected_transfers: int) -> None:
+    direct = [_walk_step(60 + extra_walk), _transit_step("A", 1800 - extra_walk)]
+    transfer = [_transit_step("A", 900), _walk_step(60), _transit_step("C", 900)]
+    alternatives = [
+        {"legs": [{"duration": {"value": 1860}, "steps": steps}]}
+        for steps in (transfer, direct)
+    ]
+    route = _parse_route({"status": "OK", "routes": alternatives})
+    assert route is not None
+    assert route.transfers == expected_transfers
+
+
 # ─── Fallback estimate ─────────────────────────────────────────────────────────
 
 def test_route_cache_key_rounds_coordinates() -> None:
@@ -782,6 +795,17 @@ def test_nontransit_invalid_timestamps_use_leg_schedule(timestamp: Any, mode: st
     assert step.depart_at == datetime.fromtimestamp(1000, NYC_TZ)
     assert step.arrive_at == datetime.fromtimestamp(1300, NYC_TZ)
     assert step.depart_at.tzinfo == step.arrive_at.tzinfo == NYC_TZ
+
+
+def test_malformed_nested_step_preserves_alternative(scheduled_directions: dict[str, Any]) -> None:
+    valid = scheduled_directions["routes"][0]
+    broken = scheduled_directions["routes"][2]
+    broken["legs"][0]["steps"][1]["transit_details"]["line"] = None
+    # The malformed trip would win on walking time if reduced to its walking steps.
+    route = _parse_route({"status": "OK", "routes": [broken, valid]})
+    assert route is not None
+    assert route.provider_route_index == 1
+    assert route.legs[1].line == "C"
 
 
 @pytest.mark.parametrize("malformed", [None, [], "invalid"])

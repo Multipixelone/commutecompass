@@ -452,6 +452,7 @@ def _parse_route(
         total_walk_seconds = 0
         transfers = 0
         prev_was_transit = False
+        malformed_step = False
 
         for leg in legs:
             fallback_at = (
@@ -464,7 +465,13 @@ def _parse_route(
             for step in steps:
                 if not isinstance(step, dict):
                     continue
-                transit_leg = _parse_step(step, NYC_TZ, fallback_at)
+                try:
+                    transit_leg = _parse_step(step, NYC_TZ, fallback_at)
+                except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+                    # Dropping a broken boarding could make a partial trip win.
+                    logger.warning("Discarding route %d with malformed step", route_index)
+                    malformed_step = True
+                    break
                 if transit_leg is None:
                     continue
 
@@ -480,7 +487,10 @@ def _parse_route(
                 else:
                     prev_was_transit = False
 
-        if not transit_legs:
+            if malformed_step:
+                break
+
+        if malformed_step or not transit_legs:
             continue
 
         # Overall display times were derived only from this candidate's validated
@@ -504,8 +514,8 @@ def _parse_route(
             provider_route_index=route_index,
         )
 
-        # Score route: minimize total_walk + 0.5 * transfers + 0.1 * duration
-        score = total_walk_seconds + 0.5 * transfers + 0.1 * total_duration
+        # At equal duration, one transfer costs three minutes of walking.
+        score = total_walk_seconds + 180 * transfers + 0.1 * total_duration
 
         if score < best_score:
             best_score = score
@@ -528,7 +538,7 @@ def plan_route(
     """Plan a route from origin to destination.
 
     Calls Google Directions API and returns the best route based on scoring:
-    minimize total_walk + 0.5 * transfers + 0.1 * duration.
+    minimize walking seconds + 180 * transfers + 0.1 * total duration in seconds.
 
     Returns None if no route found.
     """
