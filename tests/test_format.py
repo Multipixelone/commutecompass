@@ -123,6 +123,24 @@ def test_leave_route_details_are_sanitized(system: str) -> None:
     assert "x" * 201 not in result
 
 
+def test_digest_route_line_names_are_sanitized() -> None:
+    leg = TransitLeg(
+        mode="TRANSIT", system="LIRR", line="Branch\u202e\x01\nnext_*" + "x" * 250,
+        depart_at=datetime(2026, 5, 12, 8, 15, tzinfo=UTC),
+        arrive_at=datetime(2026, 5, 12, 9, 0, tzinfo=UTC),
+        duration_seconds=2700, summary="Transit",
+    )
+    result = format_digest([make_plan(make_event(), make_route([leg]))], [])
+    assert "\u202e" not in result
+    assert "\x01" not in result
+    # The line break becomes a space, keeping the route on one digest line.
+    route_line = next(line for line in result.splitlines() if "Branch" in line)
+    assert r"Branch next\_\*x" in route_line
+    # "Branch next_*" is 13 characters and the ellipsis is 1, so at most 186 remain.
+    assert "x" * 187 not in route_line
+    assert "x…" in route_line
+
+
 class TestEscapeMd:
     """Tests for escape_md MarkdownV2 escaping."""
 

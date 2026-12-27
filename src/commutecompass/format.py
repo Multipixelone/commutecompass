@@ -368,8 +368,7 @@ def _summarize_route_mode(route: Route) -> str:
 
         transit_seconds += dur
         system = leg.system or ""
-        raw_line = leg.line or ""
-        line = _normalize_line(raw_line)
+        line = _normalize_line(_sanitize_text(leg.line))
 
         if system == "MTA Subway":
             subway_seconds += dur
