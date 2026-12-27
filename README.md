@@ -12,6 +12,8 @@ A self-hosted [Python](https://www.python.org/) service that pulls events from G
 
 > note: vibe coded to high heck and back. this is exclusively for me to have less adhd time blindness :)
 
+See the [OpenSpec behavior map](openspec/README.md) for requirements, scenarios and the Commonplace integration boundary.
+
 ## Commands
 
 - [`oauth`](./src/commutecompass/cli.py) — interactive Google Calendar OAuth setup
