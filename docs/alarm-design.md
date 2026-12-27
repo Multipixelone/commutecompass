@@ -195,9 +195,9 @@ a previous day's deadline.
   at the configured idle poll interval (default 30 s), not every 2 s active poll.
 - Cache consumed wake/nap instants, handled stop/snooze timestamps, snooze
   deadline/count, ring start and the explicit enabled latch. Old cache schemas
-  load conservatively; absent live enabled state is fail-closed until a true
-  enabled value is observed. Shutdown does not falsely publish idle for a
-  recoverable ringing/snoozed alarm.
+  preserve an explicit disable. An unavailable master switch keeps the last
+  known setting, defaulting to enabled if no setting has been observed.
+  Shutdown does not falsely publish idle for a recoverable ringing/snoozed alarm.
 - HA nap cleanup waits until link is not ringing/snoozed. Explicit clearing is
   distinct from the normal future-only sensor transition.
 - Existing once-only fallback assessment is in the first three minutes after
@@ -286,8 +286,8 @@ from the published first ring. A fallback window does not invent a nap cap when
 there is no eligible plan. Nap duration, snoozes and ring profiles remain legacy.
 
 All lead/advance subtraction uses UTC elapsed minutes, including across DST.
-Logical days still start at 02:00 in `America/New_York`; event membership follows
-the event's start, not a shifted wake. A fallback clock before 02:00 belongs to
+Logical days start at 04:00 in `America/New_York`; event membership follows
+the event's start, not a shifted wake. A fallback clock before 04:00 belongs to
 the following calendar date of that logical day. Subtracting the advance/lead
 must not reassign that day if the first ring crosses midnight or the day boundary.
 Master-off, skip, manual conflict/force, and active-window locking are unchanged.
