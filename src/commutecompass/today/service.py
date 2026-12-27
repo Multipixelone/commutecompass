@@ -4,6 +4,7 @@ import argparse
 import grp
 import os
 import pickle
+import re
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
@@ -23,6 +25,7 @@ import httpx
 from commutecompass.config import CalendarSpec, Config, load_config
 from commutecompass.http_logging import sensitive_http_logging
 from commutecompass.models import Event as CalendarEvent
+from commutecompass.models import ZoneInfo
 from commutecompass.travel import read_travel
 from commutecompass.venues import VenueRegistry
 
@@ -96,16 +99,51 @@ def _missing(config: Config) -> tuple[SourceObservation, ...]:
     return tuple(SourceObservation(cal.id, None, None) for cal in config.calendars if cal.enabled)
 
 
-def _collect_alarm(client: httpx.Client, config: Config) -> AlarmEvidence:
-    if not (config.alarm.enabled and config.home_assistant.enabled and config.home_assistant_token):
-        return AlarmEvidence()
+def _zone_names(raw: object) -> frozenset[str] | None:
+    """A missing or incomplete zone inventory cannot rule out a physical match."""
+    if not isinstance(raw, list):
+        return None
+    names: set[str] = set()
+    seen: set[str] = set()
+    for row in raw:
+        if not isinstance(row, dict):
+            return None
+        entity = row.get("entity_id")
+        if not isinstance(entity, str) or not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", entity):
+            return None
+        if not entity.startswith("zone."):
+            continue
+        attrs = row.get("attributes")
+        if entity in seen or not isinstance(attrs, dict):
+            return None
+        seen.add(entity)
+        name = attrs.get("friendly_name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        try:
+            zone = ZoneInfo(name=name, entity_id=entity, lat=attrs["latitude"],
+                            lon=attrs["longitude"], radius_m=attrs.get("radius", 0.0))
+        except (KeyError, ValueError, OverflowError):
+            return None
+        names.add(zone.name.strip().lower())
+    return frozenset(names) if names else None
+
+
+def _collect_ha(
+    client: httpx.Client, config: Config,
+) -> tuple[AlarmEvidence, tuple[datetime, frozenset[str]] | None]:
     observed = _clock()
     try:
         raw = request_json(client, "GET", config.home_assistant.base_url.rstrip("/") + "/api/states",
                            headers={"Authorization": f"Bearer {config.home_assistant_token}"})
-        return observe_alarm(raw, config.alarm, _clock(), read_started_at=observed)
-    except Exception:  # noqa: BLE001 - failure of this independent source is not timeline failure
-        return AlarmEvidence()
+    except Exception:  # noqa: BLE001 - unavailable HA does not invalidate calendar evidence
+        return AlarmEvidence(), None
+    try:
+        alarm = observe_alarm(raw, config.alarm, _clock(), read_started_at=observed)
+    except Exception:  # noqa: BLE001 - keep zone evidence independent
+        alarm = AlarmEvidence()
+    names = _zone_names(raw)
+    return alarm, (observed, names) if names is not None else None
 
 
 def collect(
@@ -130,12 +168,20 @@ def collect(
         raise ValueError("invalid Today source configuration")
     zone = context.timezone if context is not None else ZONE
     traveling = context is not None and context.traveling
-    skip_alarm = context is not None and (context.traveling or context.rearm_pending)
+    skip_ha = context is not None and (context.traveling or context.rearm_pending)
     day = waking_day(_clock(), zone)
     records: list[SourceObservation] = []
     details = DetailCollector()
     with httpx.Client(timeout=3.0, trust_env=False, follow_redirects=False) as client:
-        alarm = AlarmEvidence() if skip_alarm else _collect_alarm(client, config)
+        # Cache failures too. Without alarms, only a remote label needing
+        # disambiguation can initiate this collection's single states read.
+        @cache
+        def ha() -> tuple[AlarmEvidence, tuple[datetime, frozenset[str]] | None]:
+            if skip_ha or not config.home_assistant.enabled or not config.home_assistant_token:
+                return AlarmEvidence(), None
+            return _collect_ha(client, config)
+
+        alarm = ha()[0] if config.alarm.enabled else AlarmEvidence()
         try:
             access = calendar_token(client, Path(config.paths.oauth_token_path)) if calendars else ""
         except Exception:  # noqa: BLE001 - failed authorization cannot attest an empty calendar
@@ -153,6 +199,8 @@ def collect(
             records.extend(_observe_calendars(client, access, calendars, day, details))
         else:
             with observe_planning(Path(config.paths.db_path), _clock) as planning:
+                if planning is not None:
+                    planning = replace(planning, read_zones=lambda: ha()[1])
                 for calendar in calendars:
                     records.append(observe_calendar(
                         calendar, day, leads.get(calendar.id),

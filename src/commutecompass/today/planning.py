@@ -71,6 +71,7 @@ class PlanningRead:
     connection: sqlite3.Connection
     observed_at: datetime
     still_current: Callable[[], bool]
+    read_zones: Callable[[], tuple[datetime, frozenset[str]] | None] | None = None
 
 
 @contextmanager
@@ -129,11 +130,7 @@ def _matches_policy(
             return False
     raw = current.location_effective or ""
     if current.virtual:
-        if saved.event.location_resolved is not None:
-            return False
-        # A loose calendar label can also name a live HA zone. An explicit
-        # remote clarification takes precedence; otherwise this is ambiguous.
-        return not (config.home_assistant.enabled and raw and _lookup(connection, event) is None)
+        return saved.event.location_resolved is None
     resolved = saved.event.location_resolved
     if resolved is None or not raw or _is_placeholder(raw):
         return False
@@ -200,11 +197,6 @@ def _fresh_plan(
     event: Event, config: Config, venues: VenueRegistry, connection: sqlite3.Connection,
     clock: Callable[[], datetime],
 ) -> Plan | None:
-    # A dynamic HA location or venue might override classification (including
-    # a remote label); without a verified current input we can't substitute one.
-    if config.home_assistant.enabled and event.location_raw:
-        return None
-
     event = _classify(event, config, venues, connection)
     if event.virtual:
         return remote_plan(event, config)
@@ -313,4 +305,16 @@ def observe_timing(
     if not planning.still_current():
         return None
     timing = _observe_timing(event, config, venues, clock, planning)
+    # Both fresh and scheduled timings have passed classify_event's venue and
+    # override checks. Only automatic remote labels still need live zone policy.
+    raw = (event.location_raw or "").strip()
+    if (
+        timing is not None and timing.commitment.mode == "remote" and raw
+        and config.home_assistant.enabled and _lookup(planning.connection, event) is None
+    ):
+        zones = planning.read_zones() if planning.read_zones is not None else None
+        if zones is None or raw.lower() in zones[1]:
+            return None
+        observed_at = min(timing.observed_at, zones[0])
+        timing = Timing(observed_at, min(timing.expires_at, observed_at + TTL), timing.commitment)
     return timing if planning.still_current() else None
