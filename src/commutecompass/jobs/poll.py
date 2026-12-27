@@ -696,7 +696,10 @@ def _retain_replan_safety(old: Plan, new: Plan) -> Plan:
         updated.realtime_reason = old.realtime_reason
         if updated.leave_buffer_minutes is not None:
             updated.leave_buffer_minutes += old.realtime_buffer_minutes - new.realtime_buffer_minutes
-    if old.prep_at is not None and old.leave_at is not None and updated.leave_at is not None:
+    if old.manual_prep_us or not updated.same_occurrence(old):
+        updated.inherit_manual_prep(old)
+    elif old.prep_at is not None and old.leave_at is not None and updated.leave_at is not None:
+        # Older plans carry only the effective interval, not a separate offset.
         interval = old.leave_at.astimezone(UTC) - old.prep_at.astimezone(UTC)
         updated.prep_at = (updated.leave_at.astimezone(UTC) - interval).astimezone(
             old.prep_at.tzinfo

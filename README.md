@@ -23,7 +23,7 @@ See the [OpenSpec behavior map](openspec/README.md) for requirements, scenarios 
 - [`morning`](./src/commutecompass/jobs/) — run the morning digest job
 - [`poll`](./src/commutecompass/jobs/) — run the per-minute poll loop
 - [`tomorrow`](./src/commutecompass/jobs/) — push tomorrow's earliest prep time to the configured HA script (pull-model alarm)
-- [`plan`](./src/commutecompass/planner.py) — replan a single event (debug)
+- [`plan`](./src/commutecompass/planner.py) — recalculate one event and save the plan and reminders together. Use `plan next --preview` for a read-only route check. `--from` always previews. Failed replans leave the previous schedule intact.
 - [`digest-preview`](./src/commutecompass/cli.py) — print today's digest from cache without sending
 - [`status`](./src/commutecompass/cli.py) — show next event, pending pings, and job heartbeats (`--json` for machine output)
 - [`adjust EVENT_ID --add-prep N`](./src/commutecompass/cli.py) — shift a plan's prep time by N minutes

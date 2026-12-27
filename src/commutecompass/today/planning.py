@@ -255,17 +255,28 @@ def _observe_timing(
     planning: PlanningRead,
 ) -> Timing | None:
     connection = planning.connection
-    if connection.execute(
-        "SELECT 1 FROM adjust_log WHERE event_id = ? AND undone = 0 LIMIT 1", (event.id,),
-    ).fetchone() is not None:
-        return None
+    # Only trust adjustments bound to this occurrence and corroborated by
+    # both the saved plan and its reminder generation. Legacy rows lack proof.
+    offset = 0
+    adjusted = False
+    for calendar, start, applied in connection.execute(
+        "SELECT calendar_id, event_start, applied_us FROM adjust_log "
+        "WHERE event_id = ? AND undone = 0", (event.id,),
+    ):
+        if (calendar != event.calendar_id or not isinstance(start, str)
+                or as_utc(datetime.fromisoformat(start)) != as_utc(event.start)
+                or not isinstance(applied, int)):
+            return None
+        adjusted = True
+        offset += applied
     row = connection.execute(
         "SELECT plan_json, event_start FROM plans WHERE event_id = ?", (event.id,),
     ).fetchone()
     if row is not None:
         saved = Plan.model_validate_json(row[0])
         if (
-            not _same_occurrence(event, saved.event)
+            saved.manual_prep_us != offset
+            or not _same_occurrence(event, saved.event)
             or as_utc(datetime.fromisoformat(row[1])) != as_utc(event.start)
         ):
             return None
@@ -283,8 +294,8 @@ def _observe_timing(
         # live health of the underlying route. Never use plans.planned_at.
         return timing
 
-    # Do not recompute around an orphaned or retired reminder generation.
-    if connection.execute(
+    # Do not recompute around orphaned adjustments or reminders.
+    if adjusted or connection.execute(
         "SELECT 1 FROM pings WHERE event_id = ? AND kind IN ('prep', 'leave') LIMIT 1",
         (event.id,),
     ).fetchone() is not None:

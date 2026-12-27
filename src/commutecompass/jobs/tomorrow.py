@@ -215,10 +215,12 @@ def plan_window(
         model=config.opencode_go.model,
     )
 
-    return [
-        _plan_event_safe(event, config, venue_registry, store, llm_client, ha_zones)
-        for event in events
-    ]
+    plans: list[Plan] = []
+    for event in events:
+        plan = _plan_event_safe(event, config, venue_registry, store, llm_client, ha_zones)
+        plan.inherit_manual_prep(store.get_plan(event.id))
+        plans.append(plan)
+    return plans
 
 
 def _push_earliest(config: Config, plans: list[Plan], now: datetime, *, dry_run: bool) -> Plan | None:

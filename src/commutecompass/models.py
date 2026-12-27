@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import UTC, datetime, time, timedelta
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
@@ -284,6 +284,8 @@ class Plan(BaseModel):
     route: Route | None = None
     leave_at: datetime | None = None
     prep_at: datetime | None = None
+    # Actual elapsed shift after clamping, positive for earlier prep.
+    manual_prep_us: int = 0
     error: str | None = None
     # Real latest departure the leave/prep times were derived from (before
     # any buffer).  None for older plans and plans without a route.
@@ -301,6 +303,21 @@ class Plan(BaseModel):
     # real-time is disabled, unmatched, or service is on time.
     realtime_buffer_minutes: int = 0
     realtime_reason: str | None = None
+
+    def same_occurrence(self, other: Plan) -> bool:
+        return (
+            self.event.id == other.event.id
+            and self.event.calendar_id == other.event.calendar_id
+            and self.event.start.astimezone(UTC) == other.event.start.astimezone(UTC)
+        )
+
+    def inherit_manual_prep(self, previous: Plan | None) -> None:
+        """Apply the saved offset once, even to a plan already adjusted upstream."""
+        offset = previous.manual_prep_us if previous and self.same_occurrence(previous) else 0
+        if self.prep_at is not None and offset != self.manual_prep_us:
+            delta = timedelta(microseconds=offset - self.manual_prep_us)
+            self.prep_at = (self.prep_at.astimezone(UTC) - delta).astimezone(self.prep_at.tzinfo)
+        self.manual_prep_us = offset
 
 
 class Alert(BaseModel):
@@ -348,11 +365,7 @@ class ZoneInfo(BaseModel):
 
 
 class AdjustRow(BaseModel):
-    """One row from ``adjust_log`` — what the most recent prep shift did.
-
-    Used by ``undo`` to restore the exact prior ``prep_at`` (rather than
-    re-applying the inverse offset and re-clamping against ``now``).
-    """
+    """Adjustment history; prev_prep_at records the pre-shift snapshot."""
 
     key: str
     event_id: str

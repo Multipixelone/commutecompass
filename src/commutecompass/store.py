@@ -98,7 +98,7 @@ def _json_serializer(obj: object) -> str:
 # ``PRAGMA user_version`` so future migrations can branch on the version the DB
 # was last initialised at, instead of probing every table with PRAGMA
 # table_info.  The existing column adds remain idempotent and run unconditionally.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Alert-specific announcement retries, independent of the route's saved delta.
 ALERT_NOTIFICATION_MAX_ATTEMPTS = 5
@@ -271,10 +271,19 @@ class Store:
                 conn.execute("ALTER TABLE adjust_log ADD COLUMN add_prep_minutes INTEGER")
             if "prev_prep_at" not in adj_cols:
                 conn.execute("ALTER TABLE adjust_log ADD COLUMN prev_prep_at TEXT")
+            for column, affinity in (("calendar_id", "TEXT"), ("event_start", "TEXT"),
+                                     ("applied_us", "INTEGER")):
+                if column not in adj_cols:
+                    conn.execute(f"ALTER TABLE adjust_log ADD COLUMN {column} {affinity}")
             if "undone" not in adj_cols:
                 conn.execute(
                     "ALTER TABLE adjust_log ADD COLUMN undone INTEGER NOT NULL DEFAULT 0"
                 )
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 4:
+                # Older entries cannot prove which occurrence or how much of
+                # the requested shift applied. Keep keys for retry deduplication.
+                conn.execute("""UPDATE adjust_log SET undone = 1 WHERE undone = 0 AND
+                                (calendar_id IS NULL OR event_start IS NULL OR applied_us IS NULL)""")
             # The schema transaction also serializes additive migration/dedupe.
             ping_cols = {row[1] for row in conn.execute("PRAGMA table_info(pings)").fetchall()}
             if "retired" not in ping_cols:
@@ -503,25 +512,33 @@ class Store:
 
     # ── Plan CRUD ──────────────────────────────────────────────────────────────
 
-    def upsert_plan(self, plan: Plan) -> None:
-        """Insert or replace a plan."""
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO plans (event_id, plan_json, planned_at, event_start)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(event_id) DO UPDATE SET
-                    plan_json = excluded.plan_json,
-                    planned_at = excluded.planned_at,
-                    event_start = excluded.event_start
-                """,
-                (
-                    plan.event.id,
-                    _json_dumps(plan.model_dump()),
-                    _now_iso(),
-                    plan.event.start.isoformat(),
-                ),
-            )
+    @staticmethod
+    def _invalidate_adjustments(conn: sqlite3.Connection, event_id: str) -> None:
+        # Retain keys so a delayed retry cannot apply to the next occurrence.
+        conn.execute("UPDATE adjust_log SET undone = 1 WHERE event_id = ? AND undone = 0",
+                     (event_id,))
+
+    def upsert_plan(
+        self, plan: Plan, *, conn: sqlite3.Connection | None = None, now: datetime | None = None,
+    ) -> None:
+        """Insert or replace a plan, optionally within a reminder transaction."""
+        if conn is None:
+            with self._connect() as transaction:
+                transaction.execute("BEGIN IMMEDIATE")
+                self.upsert_plan(plan, conn=transaction, now=now)
+            return
+        row = conn.execute("SELECT plan_json FROM plans WHERE event_id = ?",
+                           (plan.event.id,)).fetchone()
+        if row is None or not plan.same_occurrence(Plan.model_validate_json(row[0])):
+            self._invalidate_adjustments(conn, plan.event.id)
+        conn.execute(
+            """INSERT INTO plans (event_id, plan_json, planned_at, event_start)
+               VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET
+               plan_json = excluded.plan_json, planned_at = excluded.planned_at,
+               event_start = excluded.event_start""",
+            (plan.event.id, _json_dumps(plan.model_dump()), now.isoformat() if now else _now_iso(),
+             plan.event.start.isoformat()),
+        )
 
     def get_plan(self, event_id: str) -> Plan | None:
         """Retrieve a plan by event ID."""
@@ -563,6 +580,10 @@ class Store:
     def delete_old_plans(self, before: datetime) -> int:
         """Delete plans with event_start before given datetime. Returns count deleted."""
         with self._connect() as conn:
+            conn.execute(
+                "UPDATE adjust_log SET undone = 1 WHERE undone = 0 AND event_id IN "
+                "(SELECT event_id FROM plans WHERE event_start < ?)", (before.isoformat(),),
+            )
             cursor = conn.execute(
                 "DELETE FROM plans WHERE event_start < ?", (before.isoformat(),)
             )
@@ -661,6 +682,39 @@ class Store:
             ).fetchone()
         )
 
+    @staticmethod
+    def _shift_replan_ping(
+        conn: sqlite3.Connection, event_id: str, kind: str, old_time: datetime | None,
+        new_time: datetime, message: str, now: datetime,
+    ) -> None:
+        """Keep consumed generations, retries and snooze offsets across route changes."""
+        rows = conn.execute(
+            "SELECT id, fire_at, fired FROM pings WHERE event_id = ? AND kind = ? "
+            "AND retired = 0",
+            (event_id, kind),
+        ).fetchall()
+        for ping_id, raw_time, fired in rows:
+            if fired:
+                continue
+            fire_at = datetime.fromisoformat(raw_time).astimezone(UTC)
+            if old_time is not None:
+                shifted = fire_at + (new_time.astimezone(UTC) - old_time.astimezone(UTC))
+            else:
+                shifted = new_time.astimezone(UTC)
+            safe_time = (min(fire_at, shifted) if fire_at <= now.astimezone(UTC)
+                         else max(now.astimezone(UTC), shifted))
+            conn.execute(
+                "UPDATE pings SET fire_at = ?, message = ? WHERE id = ? AND fired = 0",
+                (safe_time.astimezone(now.tzinfo).isoformat(), message, ping_id),
+            )
+        if not rows:
+            fire_at = max(now.astimezone(UTC), new_time.astimezone(UTC))
+            conn.execute(
+                "INSERT INTO pings (id, event_id, kind, fire_at, message) VALUES (?, ?, ?, ?, ?)",
+                (str(uuid4()), event_id, kind,
+                 fire_at.astimezone(now.tzinfo).isoformat(), message),
+            )
+
     def reconcile_poll_replan(
         self, expected: Plan, updated: Plan, now: datetime,
         *, alert_notification: tuple[str, str] | None = None,
@@ -690,44 +744,15 @@ class Store:
                     or current.event.start.astimezone(UTC) <= now.astimezone(UTC)
                     or updated.event.start.astimezone(UTC) <= now.astimezone(UTC)):
                 return None
-            conn.execute(
-                "UPDATE plans SET plan_json = ?, planned_at = ?, event_start = ? WHERE event_id = ?",
-                (_json_dumps(updated.model_dump()), now.isoformat(),
-                 updated.event.start.isoformat(), expected.event.id),
-            )
+            updated.inherit_manual_prep(current)
+            self.upsert_plan(updated, conn=conn, now=now)
             for kind, old_time, new_time, formatter in (
                 ("prep", expected.prep_at, updated.prep_at, format_prep_ping),
                 ("leave", expected.leave_at, updated.leave_at, format_leave_ping),
             ):
-                rows = conn.execute(
-                    "SELECT id, fire_at, fired FROM pings WHERE event_id = ? AND kind = ? "
-                    "AND retired = 0",
-                    (expected.event.id, kind),
-                ).fetchall()
-                if new_time is None:
-                    continue  # Never discard a pending actionable alarm on failure.
-                message = formatter(updated)
-                for ping_id, raw_time, fired in rows:
-                    if fired:
-                        continue
-                    fire_at = datetime.fromisoformat(raw_time).astimezone(UTC)
-                    if old_time is not None:
-                        shifted = fire_at + (new_time.astimezone(UTC) - old_time.astimezone(UTC))
-                    else:
-                        shifted = new_time.astimezone(UTC)
-                    safe_time = (min(fire_at, shifted) if fire_at <= now.astimezone(UTC)
-                                 else max(now.astimezone(UTC), shifted))
-                    conn.execute(
-                        "UPDATE pings SET fire_at = ?, message = ? WHERE id = ? AND fired = 0",
-                        (safe_time.astimezone(now.tzinfo).isoformat(), message, ping_id),
-                    )
-                if not rows:
-                    fire_at = max(now.astimezone(UTC), new_time.astimezone(UTC))
-                    conn.execute(
-                        "INSERT INTO pings (id, event_id, kind, fire_at, message) VALUES (?, ?, ?, ?, ?)",
-                        (str(uuid4()), expected.event.id, kind,
-                         fire_at.astimezone(now.tzinfo).isoformat(), message),
-                    )
+                if new_time is not None:  # Never discard a pending alarm on poll failure.
+                    self._shift_replan_ping(conn, expected.event.id, kind, old_time, new_time,
+                                            formatter(updated), now)
             # Final row deadlines include preserved user offsets. Decide under
             # the same lock as reconciliation, not with a post-commit query.
             obsolete_prep = self._obsolete_prep(conn, updated, expected.event.id, now)
@@ -825,6 +850,7 @@ class Store:
             if not self._matches_expected(conn, expected.event.id, expected):
                 return False
             self._retire_pings(conn, expected.event.id)
+            self._invalidate_adjustments(conn, expected.event.id)
             conn.execute("DELETE FROM plans WHERE event_id = ?", (expected.event.id,))
             conn.execute("DELETE FROM alert_notifications WHERE event_id = ? AND delivered_at IS NULL",
                          (expected.event.id,))
@@ -832,10 +858,12 @@ class Store:
 
     def reconcile_morning_plan(
         self, plan: Plan, now: datetime, *, expected: Plan | None, clarification: bool = False,
-        preserve_fired: bool = False,
+        preserve_fired: bool = False, explicit: bool = False,
     ) -> bool:
         """CAS the plan and per-kind reminders, preserving last-good on outage.
 
+        ``explicit`` preserves pending offsets and consumed reminders for the
+        same occurrence; otherwise it follows the clarification deadline policy.
         ``clarification`` reconciles a user-confirmed destination change for an
         upcoming event: a changed deadline that is already past becomes due now
         instead of being dropped, while the plan keeps its real deadlines. Prep
@@ -856,19 +884,28 @@ class Store:
             transient = plan.error is not None and plan.error != "too_imminent"
             if transient and plan.event.start.astimezone(UTC) > instant and expected is not None:
                 return True  # Keep last-good route and reminders on transient failure.
-            conn.execute(
-                """INSERT INTO plans (event_id, plan_json, planned_at, event_start)
-                   VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO UPDATE SET
-                   plan_json = excluded.plan_json, planned_at = excluded.planned_at,
-                   event_start = excluded.event_start""",
-                (plan.event.id, _json_dumps(plan.model_dump()), now.isoformat(),
-                 plan.event.start.isoformat()),
-            )
+            plan.inherit_manual_prep(expected)
+            self.upsert_plan(plan, conn=conn, now=now)
             if transient and plan.event.start.astimezone(UTC) > instant:
                 return True
             upcoming = plan.event.start.astimezone(UTC) > instant
             old_leave = expected.leave_at if expected else None
             leave = plan.leave_at.astimezone(UTC) if plan.leave_at is not None else None
+            if explicit and upcoming and expected is not None and plan.same_occurrence(expected):
+                # Reconcile departure first: its final (possibly snoozed or
+                # consumed) state determines whether prep is still actionable.
+                if plan.leave_at is None:
+                    self._retire_pings(conn, plan.event.id, "leave")
+                else:
+                    self._shift_replan_ping(conn, plan.event.id, "leave", old_leave,
+                                            plan.leave_at, format_leave_ping(plan), now)
+                if plan.prep_at is None or self._obsolete_prep(conn, plan, plan.event.id, now):
+                    self._retire_pings(conn, plan.event.id, "prep")
+                else:
+                    self._shift_replan_ping(conn, plan.event.id, "prep", expected.prep_at,
+                                            plan.prep_at, format_prep_ping(plan), now)
+                return True
+            clarification = clarification or explicit
             # A removed or rescheduled leave row is about to be retired. Only
             # the same departure may inherit its due/consumed state for prep.
             leave_due = clarification and upcoming and leave is not None and (
@@ -1395,6 +1432,86 @@ class Store:
 
     # ── Adjust idempotency log ──────────────────────────────────────────────────
 
+    def shift_prep(
+        self, expected: Plan, now: datetime, *, minutes: int = 0, key: str | None = None,
+        undo: AdjustRow | None = None, global_undo: bool = False,
+    ) -> Plan | None:
+        """Commit history, plan and only the prep reminder. None means duplicate key."""
+        event_id = expected.event.id
+        instant = now.astimezone(UTC)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if key is not None and conn.execute(
+                "SELECT 1 FROM adjust_log WHERE key = ?", (key,),
+            ).fetchone():
+                return None
+            if not self._matches_expected(conn, event_id, expected):
+                raise ValueError("Plan changed; retry the adjustment.")
+            if expected.prep_at is None or expected.error or (
+                expected.leave_at is None and not expected.event.virtual
+            ):
+                raise ValueError("No scheduled prep/leave time to adjust.")
+            previous = expected.prep_at.astimezone(UTC)
+            if undo is None:
+                deadline = max(instant, previous - timedelta(minutes=minutes))
+                applied = (previous - deadline) // timedelta(microseconds=1)
+                conn.execute(
+                    """INSERT INTO adjust_log (key, event_id, applied_at, add_prep_minutes,
+                       prev_prep_at, calendar_id, event_start, applied_us)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key if key is not None else f"auto:{uuid4()}", event_id, now.isoformat(),
+                     minutes, expected.prep_at.isoformat(), expected.event.calendar_id,
+                     expected.event.start.isoformat(), applied),
+                )
+                offset = expected.manual_prep_us + applied
+            else:
+                row = conn.execute(
+                    "SELECT key, event_id, calendar_id, event_start, applied_us FROM adjust_log "
+                    "WHERE undone = 0 AND add_prep_minutes IS NOT NULL AND prev_prep_at IS NOT NULL "
+                    "AND (? OR event_id = ?) ORDER BY rowid DESC LIMIT 1",
+                    (global_undo, event_id),
+                ).fetchone()
+                if (row is None or row[0] != undo.key or row[1] != event_id
+                        or row[2] != expected.event.calendar_id or row[3] is None
+                        or datetime.fromisoformat(row[3]).astimezone(UTC)
+                        != expected.event.start.astimezone(UTC) or row[4] is None):
+                    raise ValueError("Adjustment changed or belongs to another occurrence.")
+                deadline = max(instant, previous + timedelta(microseconds=row[4]))
+                offset = expected.manual_prep_us - row[4]
+                conn.execute("UPDATE adjust_log SET undone = 1 WHERE key = ?", (undo.key,))
+            updated = expected.model_copy(update={
+                "prep_at": deadline.astimezone(now.tzinfo), "manual_prep_us": offset,
+            })
+            self.upsert_plan(updated, conn=conn, now=now)
+            self._shift_prep_ping(conn, updated, now)
+            return updated
+
+    def _shift_prep_ping(self, conn: sqlite3.Connection, plan: Plan, now: datetime) -> None:
+        from commutecompass.format import format_prep_ping
+
+        event_id = plan.event.id
+        assert plan.prep_at is not None
+        if (plan.event.start.astimezone(UTC) <= now.astimezone(UTC)
+                or (plan.leave_at and plan.leave_at.astimezone(UTC) <= now.astimezone(UTC))
+                or self._obsolete_prep(conn, plan, event_id, now)):
+            self._retire_pings(conn, event_id, "prep")
+            return
+        # Keep the generation and retry budget. Never reset the grace period
+        # for a released send or reissue a claimed/consumed reminder.
+        result = conn.execute(
+            "UPDATE pings SET fire_at = CASE WHEN send_attempts = 0 THEN ? ELSE fire_at END, "
+            "message = ? WHERE event_id = ? AND kind = 'prep' AND retired = 0 AND fired = 0",
+            (plan.prep_at.isoformat(), format_prep_ping(plan), event_id),
+        )
+        if not result.rowcount and not conn.execute(
+            "SELECT 1 FROM pings WHERE event_id = ? AND kind = 'prep' AND retired = 0",
+            (event_id,),
+        ).fetchone():
+            conn.execute(
+                "INSERT INTO pings (id, event_id, kind, fire_at, message) VALUES (?, ?, 'prep', ?, ?)",
+                (str(uuid4()), event_id, plan.prep_at.isoformat(), format_prep_ping(plan)),
+            )
+
     def record_adjust_key(self, key: str, event_id: str) -> bool:
         """Record an adjustment idempotency key; return True if new, False if dup.
 
@@ -1466,7 +1583,7 @@ class Store:
         if event_id is not None:
             sql += "AND event_id = ? "
             params = (event_id,)
-        sql += "ORDER BY applied_at DESC LIMIT 1"
+        sql += "ORDER BY rowid DESC LIMIT 1"
         with self._connect() as conn:
             row = conn.execute(sql, params).fetchone()
         if row is None:

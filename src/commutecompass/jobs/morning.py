@@ -206,6 +206,7 @@ def run(config: Config, *, silent: bool = False) -> None:
             plans.append(expected or Plan(event=event))
             continue
         plan = _plan_event_safe(event, config, venue_registry, store, llm_client, ha_zones)
+        plan.inherit_manual_prep(expected)
         if event_start >= end_utc and not _prepares_before(plan, end_utc):
             if expected is not None and _prepares_before(expected, end_utc):
                 if plan.error is not None:

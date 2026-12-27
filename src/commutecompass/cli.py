@@ -1003,11 +1003,13 @@ def alarm_daemon_cmd(ctx: click.Context) -> None:
     help="Geocode this address and use it as the origin for a what-if preview. "
     "Does NOT save the resulting plan (preview only).",
 )
+@click.option("--preview", is_flag=True, help="Show the plan without saving any changes.")
 @click.pass_context
-def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None) -> None:
+def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None,
+         preview: bool) -> None:
     """Replan a single event by selector (next / today:N / [id] / title).
 
-    Without ``--here`` or ``--from``, saves the new plan into the store.
+    Saves the new plan and reminders (including ``--here``) unless previewing.
     With ``--from <address>``, runs a preview from a custom origin and does
     not modify stored plans — useful for "what if I were leaving from
     Brooklyn?" questions in chat.
@@ -1017,7 +1019,7 @@ def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None
         sys.exit(EXIT_USAGE)
 
     cfg = _load_config(ctx.obj["config_path"])
-    if from_address is None:
+    if from_address is None and not preview:
         with _planning(cfg):
             _plan_event_cli(cfg, selector, here, from_address)
     else:
@@ -1026,10 +1028,12 @@ def plan(ctx: click.Context, selector: str, here: bool, from_address: str | None
         from commutecompass.jobs.tomorrow import preview_config
 
         with TemporaryDirectory(prefix="plan-preview-") as root:
-            _plan_event_cli(preview_config(cfg, Path(root)), selector, here, from_address)
+            _plan_event_cli(preview_config(cfg, Path(root)), selector, here, from_address,
+                            is_preview=True)
 
 
-def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | None) -> None:
+def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | None,
+                    *, is_preview: bool = False) -> None:
     from commutecompass.calendar_client import CalendarClient
     from commutecompass.geocode import geocode as _geocode
     from commutecompass.llm import OpencodeGoClient
@@ -1082,8 +1086,6 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
             lon=geo.lon,
         )
 
-    is_preview = from_address is not None
-
     # Fetch the event from the store first (today's planned event)
     existing = store.get_plan(event_id)
     if existing is None:
@@ -1113,32 +1115,42 @@ def _plan_event_cli(cfg: Config, selector: str, here: bool, from_address: str | 
             cfg.home_assistant_token,
         )
 
-    new_plan = plan_event(
-        event=event,
-        config=cfg,
-        venues=venues,
-        store=store,
-        llm=llm,
-        origin_override=origin_override,
-        ha_zones=ha_zones,
-    )
+    try:
+        new_plan = plan_event(
+            event=event,
+            config=cfg,
+            venues=venues,
+            store=store,
+            llm=llm,
+            origin_override=origin_override,
+            ha_zones=ha_zones,
+        )
+    except Exception as exc:  # noqa: BLE001 - map planner/provider failures to a safe CLI exit
+        click.echo(f"Planning failed ({type(exc).__name__}); no plan saved.", err=True)
+        sys.exit(EXIT_TRANSIENT)
 
-    if not is_preview:
-        store.upsert_plan(new_plan)
+    if (new_plan.error is not None or new_plan.prep_at is None
+            or (new_plan.leave_at is None and not new_plan.event.virtual)):
+        click.echo(f"Plan error: {new_plan.error or 'incomplete timing'}", err=True)
+        sys.exit(EXIT_UNRESOLVED)
+    if new_plan.event.id != event_id or (existing and not new_plan.same_occurrence(existing)):
+        click.echo("Plan returned for a different event occurrence.", err=True)
+        sys.exit(EXIT_UNRESOLVED)
+    if is_preview:
+        new_plan.inherit_manual_prep(existing)
+    elif not store.reconcile_morning_plan(new_plan, now_nyc(), expected=existing, explicit=True):
+        click.echo("Plan changed while recalculating; retry.", err=True)
+        sys.exit(EXIT_TRANSIENT)
 
-    if new_plan.error:
-        click.echo(f"Plan error: {new_plan.error}")
+    suffix = " (preview — not saved)" if is_preview else ""
+    click.echo(f"Plan for {event_id}:{suffix}")
+    if new_plan.leave_at is not None:
+        click.echo(f"  Leave at:   {new_plan.leave_at.strftime('%H:%M:%S')}")
     else:
-        assert new_plan.prep_at is not None
-        suffix = " (preview — not saved)" if is_preview else ""
-        click.echo(f"Plan for {event_id}:{suffix}")
-        if new_plan.leave_at is not None:
-            click.echo(f"  Leave at:   {new_plan.leave_at.strftime('%H:%M:%S')}")
-        else:
-            click.echo("  Video call — no commute")
-        click.echo(f"  Start prep: {new_plan.prep_at.strftime('%H:%M:%S')}")
-        if new_plan.route:
-            click.echo(f"  Duration:   {new_plan.route.total_duration_seconds // 60} min")
+        click.echo("  Video call — no commute")
+    click.echo(f"  Start prep: {new_plan.prep_at.strftime('%H:%M:%S')}")
+    if new_plan.route:
+        click.echo(f"  Duration:   {new_plan.route.total_duration_seconds // 60} min")
 
 
 # ─────────── test-notify ─────────────────────────────────────────────────────
@@ -1422,6 +1434,7 @@ def adjust(
 
     with _planning(cfg):
         store = Store(Path(cfg.paths.db_path))
+        store.init_schema()
         event_id = _resolve_or_exit(selector, store)
         _apply_adjust(
             store, event_id, add_prep=add_prep, idempotency_key=idempotency_key
@@ -1435,17 +1448,7 @@ def _apply_adjust(
     add_prep: int,
     idempotency_key: str | None = None,
 ) -> None:
-    """Core prep-shift logic shared by ``adjust`` and (indirectly) ``undo``.
-
-    ``undo`` doesn't reuse this directly — it restores the exact prior
-    ``prep_at`` from ``adjust_log.prev_prep_at`` rather than re-applying an
-    inverse offset — but the structure is kept aligned so future variants
-    can fall through here.
-    """
-    from datetime import timedelta
-
-    from commutecompass.format import format_prep_ping
-    from commutecompass.models import PingEntry
+    """Shift the selected plan and its prep reminder together."""
     from commutecompass.timeutil import now_nyc
 
     plan = store.get_plan(event_id)
@@ -1459,43 +1462,16 @@ def _apply_adjust(
         )
         sys.exit(EXIT_UNRESOLVED)
 
-    # Log the row BEFORE mutating so the prev_prep_at captures the pre-shift
-    # value.  When an idempotency key is supplied, a duplicate insert returns
-    # None and we no-op (matches the previous behaviour of record_adjust_key).
-    prev_prep_at = plan.prep_at
-    actual_key = store.record_adjust(
-        event_id,
-        add_prep_minutes=add_prep,
-        prev_prep_at=prev_prep_at,
-        key=idempotency_key,
-    )
-    if actual_key is None:
-        click.echo(
-            f"adjust {event_id}: idempotency key already applied — no-op."
-        )
+    try:
+        updated = store.shift_prep(plan, now_nyc(), minutes=add_prep, key=idempotency_key)
+    except ValueError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(EXIT_UNRESOLVED)
+    if updated is None:
+        click.echo(f"adjust {event_id}: idempotency key already applied — no-op.")
         return
-
-    now = now_nyc()
-    new_prep_at = plan.prep_at - timedelta(minutes=add_prep)
-    new_prep_at = max(new_prep_at, now)
-    plan.prep_at = new_prep_at
-
-    store.upsert_plan(plan)
-
-    if new_prep_at > now:
-        import uuid
-
-        store.schedule_ping(
-            PingEntry(
-                id=str(uuid.uuid4()),
-                event_id=event_id,
-                kind="prep",
-                fire_at=new_prep_at,
-                fired=False,
-                message=format_prep_ping(plan),
-            )
-        )
-
+    new_prep_at = updated.prep_at
+    assert new_prep_at is not None
     direction = "earlier" if add_prep > 0 else "later"
     leave_note = (
         f"leave_at {plan.leave_at.strftime('%I:%M %p').lstrip('0')} unchanged."
@@ -1807,7 +1783,7 @@ def unmute(ctx: click.Context, selector: str) -> None:
 def undo(ctx: click.Context, selector: str | None) -> None:
     """Revert the most recent adjust (globally or scoped to SELECTOR).
 
-    Restores ``prep_at`` to the exact value recorded in ``adjust_log``, marks
+    Reverses the actual shift relative to the latest route, marks
     the row ``undone=1``, and reschedules the prep ping accordingly.  Running
     ``undo`` again walks one more step back through the adjust history.
     """
@@ -1817,14 +1793,11 @@ def undo(ctx: click.Context, selector: str | None) -> None:
 
 
 def _undo(cfg: Config, selector: str | None) -> None:
-    import uuid
-
-    from commutecompass.format import format_prep_ping
-    from commutecompass.models import PingEntry
     from commutecompass.store import Store
     from commutecompass.timeutil import now_nyc
 
     store = Store(Path(cfg.paths.db_path))
+    store.init_schema()
     event_id_filter: str | None = None
     if selector is not None:
         event_id_filter = _resolve_or_exit(selector, store)
@@ -1837,34 +1810,15 @@ def _undo(cfg: Config, selector: str | None) -> None:
 
     plan = store.get_plan(row.event_id)
     if plan is None:
-        # Plan rolled off — still mark the row undone so the next undo can
-        # progress, but tell the user nothing was restored.
-        store.mark_adjust_undone(row.key)
-        click.echo(
-            f"adjust_log row for {row.event_id} cleared, but the plan is no longer in today's set."
-        )
-        return
-
-    assert row.prev_prep_at is not None
-    now = now_nyc()
-    restored = row.prev_prep_at
-    restored = max(restored, now)
-    plan.prep_at = restored
-    store.upsert_plan(plan)
-    store.mark_adjust_undone(row.key)
-
-    if restored > now:
-        store.schedule_ping(
-            PingEntry(
-                id=str(uuid.uuid4()),
-                event_id=row.event_id,
-                kind="prep",
-                fire_at=restored,
-                fired=False,
-                message=format_prep_ping(plan),
-            )
-        )
-
+        click.echo("The adjusted plan is no longer available.", err=True)
+        sys.exit(EXIT_NOT_FOUND)
+    try:
+        updated = store.shift_prep(plan, now_nyc(), undo=row, global_undo=selector is None)
+    except ValueError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(EXIT_UNRESOLVED)
+    assert updated is not None and updated.prep_at is not None
+    restored = updated.prep_at
     click.echo(
         f"Reverted adjust on {row.event_id} ({row.add_prep_minutes:+d} min). "
         f"prep_at now {restored.strftime('%I:%M %p').lstrip('0')}."

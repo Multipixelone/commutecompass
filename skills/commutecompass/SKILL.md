@@ -35,7 +35,8 @@ to stdout; relay that stdout back to the user.
 | Change a decision | `scripts/clarify-rules-edit.sh ID --revision N --remote` or replace `--remote` with `--at "VENUE"` |
 | Forget a decision | `scripts/clarify-rules-forget.sh ID --revision N` |
 | "where am I right now according to HA?"                                  | `scripts/where.sh`                                |
-| "replan event X" / "what's the route for X?"                             | `scripts/plan-event.sh <selector>`                |
+| "what's the route for X?" | `scripts/plan-event.sh <selector> --preview` |
+| "replan event X" (save plan and reminders) | `scripts/plan-event.sh <selector>` |
 | "what if I were leaving from <address>?"                                 | `scripts/plan-event.sh <selector> --from "<addr>"` (preview only) |
 | "I need 45 min to shower before <event>" / "shift prep earlier by N min" | `scripts/adjust.sh <selector> --add-prep 45`      |
 | "undo that adjust" / "revert the last shift"                             | `scripts/undo.sh [<selector>]`                    |
@@ -288,9 +289,8 @@ purpose.
 - `morning` and `poll` mutate state (fire pings, send messages). Confirm with
   the user before running them on demand if the cause for the user's request is
   unclear.
-- `digest-preview`, `where`, `plan-event` (without `--from`), `config-show`,
-  `mta-alerts`, and `realtime` are pure reads — invoke freely. `plan-event --from <addr>`
-  is also a read (preview only; never saves).
+- Use `plan-event <selector> --preview` for route questions. `--from <addr>` also previews without saving. Only run `plan-event` without either flag for an explicit replan: success updates the plan and reminders together, including with `--here`. Report failures rather than claiming a new schedule.
+- `digest-preview`, `where`, `config-show`, `mta-alerts`, and `realtime` are reads.
 - `gtfs-refresh` downloads the static subway GTFS (~20 MB) and rebuilds
   `gtfs.db`; it runs daily before `morning` via systemd. Only run it on demand
   when the user asks; the previous index is kept if it fails.
@@ -302,8 +302,7 @@ purpose.
   retry the same request, pass a stable key (e.g. an upstream correlation id,
   or `<event_id>:<add_prep>:<YYYYMMDD>`) so duplicate retries no-op rather
   than stacking the offset.
-- `undo` reverts one adjust at a time and walks history on repeat calls. Each
-  call restores `prep_at` to the exact value captured before that adjust.
+- Prep shifts follow the recalculated schedule until the event start changes or the shift is undone. `undo` removes the most recent shift from the current schedule, never scheduling prep in the past.
 - `mute` is forward-looking: a ping that has already fired stays fired. To
   silence an already-sent prep ping, use `snooze --skip` *before* it fires.
 - `mute --today` cancels pending pings and re-mutes them until end-of-day;
