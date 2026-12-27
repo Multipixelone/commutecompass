@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -847,6 +848,22 @@ def test_all_config_secrets_redacted(minimal_toml: Path, field: str) -> None:
     config = Config.model_validate(tomllib.loads(minimal_toml.read_text())).model_dump()
     config[field] = "sensitive-value"
     assert redact_for_display(config)[field] == "***REDACTED***"
+
+
+@pytest.mark.parametrize("render", [render_config_toml, render_config_json])
+def test_rendered_config_never_discloses_heartbeat_token(
+    minimal_toml: Path, render: Callable[[Config], str],
+) -> None:
+    import tomllib
+
+    url = "https://heartbeat.example/SYNTHETIC_PRIVATE"
+    raw = tomllib.loads(minimal_toml.read_text())
+    raw["monitoring"] = {"heartbeat_url": url}
+    cfg = Config.model_validate(raw)
+
+    assert "SYNTHETIC_PRIVATE" not in render(cfg)
+    # Redaction is display-only: the job still needs the real URL.
+    assert cfg.monitoring.heartbeat_url == url
 
 
 @pytest.mark.parametrize("field", ["password", "credential", "bearer"])

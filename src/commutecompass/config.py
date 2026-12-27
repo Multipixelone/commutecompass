@@ -616,6 +616,7 @@ def load_config(toml_path: Path) -> Config:
 # Substrings that mark a field as a secret — checked anywhere in the field
 # name. Covers `*_token`, `*_secret_*`, `*_key`, `oauth_*`, etc.
 _SECRET_FIELD_PATHS = frozenset({
+    "monitoring.heartbeat_url",
     "google_maps_api_key",
     "google_oauth_client_secret_json",
     "telegram_bot_token",
