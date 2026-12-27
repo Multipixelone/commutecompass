@@ -79,6 +79,42 @@ def test_incomplete_plan_has_only_fixed_cause(
     assert result.next_event == ""
 
 
+@pytest.mark.parametrize(("history", "wake", "final", "cap"), [
+    ("none", "06:45", "07:45", "07:00"),
+    ("later-fallback", "06:45", "07:45", "07:00"),
+    ("earlier-calendar", "05:45", "06:45", "06:00"),
+    ("forced-manual", "09:00", "10:00", "07:00"),
+])
+def test_later_unresolved_event_preserves_early_departure_and_nap_cap(
+    tmp_path: Path, history: str, wake: str, final: str, cap: str,
+) -> None:
+    cfg = _config(tmp_path)
+    cfg.alarm.window.first_alarm_lead_minutes = 60
+    cfg.alarm.window.prep_advance_minutes = 15
+    early = _commute_plan(_nyc(2026, 10, 16, 8, 13))  # Leave at 08:00.
+    later = _plan(_nyc(2026, 10, 16, 15), error="location_unresolved")
+    day = date(2026, 10, 16)
+    with patch("commutecompass.ha_client.call_service", return_value=True) as service, patch(
+        "commutecompass.notify.build_notifier",
+    ):
+        if history in ("later-fallback", "earlier-calendar"):
+            prior = [] if history == "later-fallback" else [_commute_plan(_nyc(2026, 10, 16, 7, 13))]
+            _, ok = publish(cfg, now=_nyc(2026, 10, 15, 20), plans_for_day=_provider({day: prior}))
+            assert ok
+            service.reset_mock()
+        elif history == "forced-manual":
+            save_manual(cfg, ManualWake(_nyc(2026, 10, 16, 10), force=True))
+
+        result, ok = publish(cfg, now=_nyc(2026, 10, 15, 21),
+                             plans_for_day=_provider({day: [early, later]}))
+    assert ok and result.warning and "location_unresolved" in result.warning
+    service.assert_called_once()
+    payload = service.call_args.kwargs["data"]
+    for field, expected in (("wake_at", wake), ("deadline_at", final), ("next_prep_at", cap)):
+        target = datetime.fromisoformat(f"{day}T{expected}-04:00")
+        assert payload[field] and datetime.fromisoformat(payload[field]) == target
+
+
 def test_missing_prep_without_error_has_distinct_cause(tmp_path: Path) -> None:
     result = compute_wake(_config(tmp_path), _nyc(2026, 10, 15, 5),
                           _provider({date(2026, 10, 15): [_private_plan(None)]}))

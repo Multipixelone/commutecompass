@@ -88,7 +88,8 @@ def _safe_plan_error(plan_error: str | None) -> str:
 class _IncompletePlanningError(AlarmError):
     """All blockers for one logical day, not just the first event in the feed."""
 
-    def __init__(self, plans: list[Plan]) -> None:
+    def __init__(self, plans: list[Plan], candidates: list[_WakeCandidate]) -> None:
+        self.candidates = candidates
         self.reasons = tuple(dict.fromkeys(_safe_plan_error(p.error) for p in plans))
         self.location_blockers = frozenset(
             _occurrence_key(p) for p in plans if p.error == "location_unresolved"
@@ -283,7 +284,7 @@ def _day_candidates(
                 else (prep.astimezone(UTC) - lead).astimezone(NYC_TZ))
         candidates.append(_WakeCandidate(day, morning, wake, deadline, plan))
     if blockers:
-        raise _IncompletePlanningError(blockers)
+        raise _IncompletePlanningError(blockers, candidates)
     return candidates
 
 
@@ -370,7 +371,7 @@ def _compute_wake(
                 warnings.append(f"Alarm planning incomplete; degraded computation (cause={reason})")
                 other_failure |= reason != "location_unresolved"
             location_blockers.update(exc.location_blockers)
-            candidates.append(_fallback_candidate(day, config))
+            candidates.extend(exc.candidates)
         except AlarmError:
             warnings.append("Alarm planning incomplete; degraded computation")
             other_failure = True
@@ -442,8 +443,15 @@ def _compute_wake(
     )
     warning = "; ".join(dict.fromkeys(warnings)) or None
     blockers = frozenset(location_blockers) if not other_failure else frozenset()
-    if warning and bound_manual is None:
-        raise _DegradedComputationError(warning, blockers)
+    if warning and bound_manual is None and selected.plan is None:
+        # Future prep can have an elapsed first ring. Only keep the ordinary
+        # fallback and nap cap if a calendar wake is still eligible without it.
+        calendar_wakes = _first_by_morning(
+            [c for c in candidates if c.plan is not None], now, elapsed_morning,
+        )
+        if not any(c.morning >= selected.morning and c.wake.astimezone(UTC) > now_utc
+                   for c in calendar_wakes):
+            raise _DegradedComputationError(warning, blockers)
     deadline = selected.deadline
     return WakeResult(
         wake_at=to_nyc(selected.wake),
@@ -578,6 +586,25 @@ def _retained(
         return None
 
 
+def _protect_earliest(current: WakeResult, retained: WakeResult, now: datetime) -> WakeResult:
+    """Protect the earlier wake and nap cap independently during partial recovery."""
+    # A retained calendar conflict has already beaten the manual final by
+    # deadline, not by first ring (explicit snooze counts can change the lead).
+    if current.source == "manual":
+        winner = retained
+    elif current.wake_at.astimezone(UTC) <= retained.wake_at.astimezone(UTC):
+        winner = current
+    else:
+        winner = retained
+    cap = current
+    if (retained.next_prep_at is not None
+            and retained.next_prep_at.astimezone(UTC) > now.astimezone(UTC)
+            and (current.next_prep_at is None
+                 or retained.next_prep_at.astimezone(UTC) < current.next_prep_at.astimezone(UTC))):
+        cap = retained
+    return replace(winner, next_prep_at=cap.next_prep_at, next_event=cap.next_event)
+
+
 def compute_wake(
     config: Config, now: datetime, plans_for_day: PlansProvider,
     manual: ManualWake | None = None,
@@ -629,7 +656,9 @@ def compute_wake(
         if result.warning and "degraded computation" in result.warning:
             retained = prefer_retained(result.warning, result._location_blockers)
             if retained is not None:
-                return retained
+                if result.plan is None and result.next_prep_at is None:
+                    return retained
+                return _protect_earliest(result, retained, now)
         return result
     except Exception as exc:  # noqa: BLE001 — safety boundary for arbitrary planning failures
         warning = (str(exc) if isinstance(exc, AlarmError) else
@@ -682,7 +711,8 @@ def _retain_live_on_upgrade(
     from commutecompass.alarm_contract import parse_schedule
     from commutecompass.alarm_state import load_last_publish
 
-    if not result.warning or result.source != "fallback":
+    if (not result.warning or result.source not in ("fallback", "calendar")
+            or result.manual_deadline_at is not None):
         return result
     try:
         if load_last_publish(config) is not None:
@@ -728,13 +758,17 @@ def _retain_live_on_upgrade(
         if wake is None or wake.astimezone(UTC) <= now.astimezone(UTC):
             return result
         day, _ = logical_day_window(deadline or wake)
-        return WakeResult(wake, day.date(), "retained", next_prep_at=next_prep,
-                          deadline_at=deadline, manual_snoozes=count,
-                          deadline_source="manual" if count is not None else None,
-                          manual_deadline_at=(manual.deadline_at
-                                              if count is not None and manual else None),
-                          warning=result.warning + "; retaining future live HA wake",
-                          _location_blockers=result._location_blockers)
+        live = WakeResult(
+            wake, day.date(), "retained", next_prep_at=next_prep,
+            deadline_at=deadline, manual_snoozes=count,
+            deadline_source="manual" if count is not None else None,
+            manual_deadline_at=manual.deadline_at if count is not None and manual else None,
+            warning=result.warning + "; retaining future live HA wake",
+            _location_blockers=result._location_blockers,
+        )
+        if result.plan is None and result.next_prep_at is None:
+            return live
+        return _protect_earliest(result, live, now)
     except Exception:  # noqa: BLE001 — optional bootstrap recovery fails open to safe fallback
         logger.warning("Could not read a valid future live HA alarm")
         return result

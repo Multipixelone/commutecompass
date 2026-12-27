@@ -395,14 +395,17 @@ def test_calendar_fetch_failure_returns_none(tomorrow_config: Config) -> None:
     assert result is None
 
 
-def test_plan_failure_skips_partial_prep_push_but_publishes_safe_wake(tomorrow_config: Config) -> None:
-    """Legacy prep push rejects partial plans; wake publication uses safety."""
+def test_plan_exception_skips_prep_push_but_preserves_commute_window(tomorrow_config: Config) -> None:
+    """A later planning exception must not delay the morning class wake."""
     events = _tomorrow_events()[:2]
     route = _route()
     early_prep = events[1].start - timedelta(minutes=65)
     tomorrow_config.alarm.enabled = True
     clock = (events[0].start - timedelta(days=1)).replace(hour=20, minute=0, second=0, microsecond=0)
-    expected_fallback = events[0].start.replace(hour=12, minute=0, second=0, microsecond=0)
+    leave = events[1].start - timedelta(minutes=45)
+    window = tomorrow_config.alarm.window
+    expected_final = leave - timedelta(minutes=window.prep_advance_minutes)
+    expected_first = expected_final - timedelta(minutes=window.first_alarm_lead_minutes)
 
     def fake_plan(event: Event, **_: Any) -> Plan:
         if event.id == "evt-late":
@@ -410,7 +413,7 @@ def test_plan_failure_skips_partial_prep_push_but_publishes_safe_wake(tomorrow_c
         return Plan(
             event=event,
             route=route,
-            leave_at=events[1].start - timedelta(minutes=45),
+            leave_at=leave,
             prep_at=early_prep,
         )
 
@@ -431,10 +434,9 @@ def test_plan_failure_skips_partial_prep_push_but_publishes_safe_wake(tomorrow_c
     assert result is None
     mock_push.assert_not_called()
     publish_wake.assert_called_once()
-    expected_first = expected_fallback.replace(hour=11, minute=23)
     payload = publish_wake.call_args.kwargs["data"]
     assert payload["wake_at"] == expected_first.isoformat()
-    assert payload["deadline_at"] == expected_fallback.isoformat()
+    assert payload["deadline_at"] == expected_final.isoformat()
     notifier.return_value.send.assert_called_once()
 
 
@@ -534,7 +536,9 @@ def test_partial_calendar_failure_does_not_publish(tomorrow_config: Config) -> N
     alarm.assert_not_called()
 
 
-def test_partial_plan_failure_skips_prep_push_but_publishes_fallback(tomorrow_config: Config) -> None:
+def test_partial_plan_failure_skips_prep_push_but_preserves_prep_only_wake(
+    tomorrow_config: Config,
+) -> None:
     from commutecompass.config import AlarmConfig
 
     tomorrow_config.alarm = AlarmConfig(enabled=True)
@@ -557,12 +561,9 @@ def test_partial_plan_failure_skips_prep_push_but_publishes_fallback(tomorrow_co
         assert tomorrow_run(tomorrow_config) is None
     legacy.assert_not_called()
     alarm.assert_called_once()
-    assert alarm.call_args.kwargs["data"]["wake_at"] == datetime(
-        2026, 10, 16, 11, 23, tzinfo=NYC_TZ,
-    ).isoformat()
-    assert alarm.call_args.kwargs["data"]["deadline_at"] == datetime(
-        2026, 10, 16, 12, tzinfo=NYC_TZ,
-    ).isoformat()
+    payload = alarm.call_args.kwargs["data"]
+    assert payload["wake_at"] == datetime(2026, 10, 16, 8, 30, tzinfo=NYC_TZ).isoformat()
+    assert payload["deadline_at"] == ""
     notifier.return_value.send.assert_called_once()
 
 
