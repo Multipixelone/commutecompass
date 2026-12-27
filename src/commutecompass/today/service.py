@@ -349,6 +349,8 @@ def _refresh(args: argparse.Namespace, stopping: Event) -> Collection | None:
     deadline = monotonic() + COLLECT_TIMEOUT
     command = _worker_command("--worker", "--config", args.config)
     # Anonymous memory, not a temporary file: event details must not reach disk.
+    if not hasattr(os, "memfd_create"):
+        return None
     memory = os.memfd_create("commutecompass-today")
     with os.fdopen(memory, "w+b") as output, subprocess.Popen(
         command, stdout=output, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -491,8 +493,9 @@ def _run(
                 if stopping.is_set():
                     break
                 if result is None:
-                    # Reports coverage lost; never gives a fresh timestamp to prior evidence.
-                    result = Collection(missing, AlarmEvidence(), context)
+                    # A failed worker says nothing about cancellations. Let both
+                    # documents expire independently without issuing a revision.
+                    raise ValueError("Today worker returned no observations")
                 collected = result.context if result.context is not None else _LEGACY_CONTEXT
                 if collected != context:
                     # Collected under another travel generation; publish only
