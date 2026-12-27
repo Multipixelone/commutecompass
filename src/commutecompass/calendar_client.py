@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from google.auth.exceptions import RefreshError
@@ -51,6 +52,43 @@ def calendar_occurrences(events: list[Event]) -> dict[tuple[str, str], Event]:
 
 _URL_RE = re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE)
 
+
+
+def _is_join_url(value: str) -> bool:
+    """Recognize provider join routes, not marketing pages or embedded links."""
+    try:
+        url = urlsplit("https://" + value if value.lower().startswith("www.") else value)
+        host = url.hostname
+        if not host or url.username is not None or url.port not in (None, 80, 443):
+            return False
+    except ValueError:  # Malformed authority or port in calendar text.
+        return False
+    if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*", host):
+        return False
+
+    path = url.path.removesuffix("/")
+    if host == "meet.google.com":
+        return bool(re.fullmatch(r"/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[\w-]+)", path))
+    if host in ("zoom.us", "zoom.com", "zoomgov.com") or host.endswith(
+        (".zoom.us", ".zoom.com", ".zoomgov.com")
+    ):
+        return bool(re.fullmatch(r"/(?:(?:j|s|w|wc/join)/[0-9]+|my/[\w.-]+|wc/[0-9]+/join)", path))
+    if host in ("teams.microsoft.com", "teams.microsoft.us", "teams.cloud.microsoft",
+                "teams.live.com"):
+        return bool(re.fullmatch(r"/(?:l/meetup-join/[^/]+(?:/0)?|meet/[0-9]+)", path))
+    if host == "webex.com" or host.endswith(".webex.com"):
+        return bool(
+            re.fullmatch(r"/(?:meet|join)/[\w.@-]+", path)
+            or (re.fullmatch(r"/(?:[\w-]+/)?j\.php", path)
+                and re.search(r"(?:^|&)MTID=[^&]+", url.query, re.IGNORECASE))
+        )
+    if host == "global.gotomeeting.com":
+        return bool(re.fullmatch(r"/join/[0-9]+", path))
+    if host in ("join.skype.com", "meet.jit.si", "meet.goto.com"):
+        return bool(re.fullmatch(r"/[\w-]+", path))
+    return False
+
+
 # Whole-label remote locations ("Microsoft Teams Meeting", "Zoom", "Phone
 # call", "Online").  Matched against the *entire* normalized part, never as a
 # substring, so hybrids ("Teams; 200 Example St") and venue names that merely
@@ -81,8 +119,8 @@ def is_remote_label(part: str) -> bool:
     stripped = part.strip()
     if not stripped:
         return False
-    if _URL_RE.match(stripped):
-        return True
+    if _URL_RE.fullmatch(stripped):
+        return _is_join_url(stripped)
     normalized = _normalize_label(stripped)
     return bool(normalized) and _REMOTE_LABEL_RE.match(normalized) is not None
 
@@ -94,7 +132,7 @@ def _is_virtual_only(item: dict[str, Any]) -> bool:
     ``location`` stays empty; other providers paste the join URL or a label
     such as "Microsoft Teams Meeting" into ``location``.  Either way there is
     nowhere to travel to (the event is still planned, with a get-ready time
-    but no commute).  Every separated part of the location must be a URL or
+    but no commute).  Every separated part must be a recognized join URL or
     a whole remote label; any other part (a street address, a room) keeps the
     event physical even if it also has a call attached.
     """
