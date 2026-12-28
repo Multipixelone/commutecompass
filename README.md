@@ -55,11 +55,17 @@ commutecompass-skill travel clear
 
 For the standalone CLI, use `commutecompass --config /path/to/config.toml travel …`. The override persists across restarts until you clear it. It does not change the host clock, calendar events or home timezone.
 
-Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Each appointment blocks only its scheduled start to end, with no preparation or commute buffer. When all calendars are current and complete, gaps count as usable time for recommendations, including after the last appointment or on an empty day. NYC weather, commute reminders and automatic wake planning pause while away. Cached clients can show the prior schedule until their next successful refresh or its expiry (up to three minutes).
+Today uses the destination’s 04:00–04:00 waking day on refresh. Calendar appointments keep their original instants. Each appointment blocks only its scheduled start to end, with no preparation or commute buffer. When all calendars are current and complete, gaps count as usable time for recommendations, including after the last appointment or on an empty day. NYC weather, commute reminders and home wake publication pause while away. Cached clients can show the prior schedule until their next successful refresh or its expiry (up to three minutes).
+
+**Away wakes are phone-only.** `travel set` and scheduled `tomorrow` or `alarm publish` refresh the destination plan. Interactive and dry-run publication stay paused. An eligible calendar wake is one protected ring at event start minus `wake_lead_minutes`, with no route. The fallback uses the destination clock and the usual wake window, even if calendars are unavailable.
+
+The wake master must be on. The daemon tracks the paired session silently: no home wake audio or lighting. Check registration on the phone; a successful plan doesn't mean it will ring.
 
 Naps remain separate. For a relative nap, use `alarm nap 30`; `alarm nap --until HH:MM` still uses New York time. The [Home Assistant travel integration](docs/alarm-ha-contract.md#status-wire-format-and-consumer-rules) requires updated automations and fresh daemon status. Without them, Home Assistant can still send critical fallback notifications, start wake lighting, or shorten or reject naps based on the old prep time.
 
-**Check any existing phone and Home Assistant alarms yourself.** Pausing CommuteCompass does not recall alarms already copied to another device. After clearing travel mode, local wake playback stays paused until CommuteCompass publishes a fresh home schedule and reads matching values back from Home Assistant. A newly calculated fallback wake counts if the calendar is unavailable. Legacy installations must expose readable UTC wake and prep helpers, the applicable deadline helper, and the manual wake policy helper even for ordinary wakes. Missing or mismatched values leave local wakes paused. Run `commutecompass-skill alarm publish` to request one immediately if you use wake alarms.
+**Check existing phone and Home Assistant alarms yourself.** Changing destinations, clearing travel or turning the master off retires the old session. An offline phone can keep its alarm until the next verified pull.
+
+After clearing travel mode, home wakes on both devices stay paused until CommuteCompass publishes a fresh home schedule and reads matching values back from Home Assistant. A newly calculated fallback wake counts if the calendar is unavailable. Legacy installations must expose readable UTC wake and prep helpers, the applicable deadline helper, and the manual wake policy helper even for ordinary wakes. Missing or mismatched values leave local wakes paused. Run `commutecompass-skill alarm publish` to request one immediately if you use wake alarms.
 
 ## Configuration
 

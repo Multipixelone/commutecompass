@@ -427,6 +427,20 @@ The daemon does not publish the destination or travel generation. A temporary
 read failure is not a dismissal. Confirmed travel can end an active wake with
 reason `travel_suppressed`; this is not desktop activity.
 
+While `away`, the daemon advances a phone-only session from pending to active
+silently. Destination times stay out of home helpers. No home wake audio,
+lighting trigger, wake acknowledgement or desktop dismissal. The paired phone
+can register, snooze each eligible ring once and confirm dismissal of the
+matching protected final. A calendar wake has only that final; the destination
+fallback follows the configured window.
+
+Only confirmed master-on and readable travel state authorize a new wake.
+Master-off withdraws pending and active wakes. Changing destination or clearing
+travel retires the previous generation; late commands stay invalid across
+restarts. An offline phone may keep old registrations until a verified pull.
+Both home delivery paths wait for fresh publication and matching HA readback;
+retained helpers cannot rearm them.
+
 Travel-aware HA consumers need a fresh, valid observation before suppressing
 wake fallback or releasing wake lighting for `away` or `rearm_pending`. Only
 `away` bypasses the home prep cap for new naps. Missing, stale, future or

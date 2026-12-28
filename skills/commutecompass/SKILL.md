@@ -58,7 +58,7 @@ to stdout; relay that stdout back to the user.
 | "clear my manual departure alarm" | `scripts/alarm-wake.sh --clear` |
 | "skip my next wake/nap alarm" | `scripts/alarm-skip.sh` |
 | "enable wake alarms" / "disable wake alarms" | `scripts/alarm-on.sh` / `scripts/alarm-off.sh` |
-| "I'm traveling; pause my NYC commute and wake" | `scripts/travel-set.sh <IANA_ZONE>` |
+| "I'm traveling; pause NYC commutes and home wakes" | `scripts/travel-set.sh <IANA_ZONE>` |
 | "is travel mode on?" | `scripts/travel-status.sh [--json]` |
 | "I'm back home; resume NYC commutes" | `scripts/travel-clear.sh` |
 | "refresh my wake alarm" | `scripts/alarm-publish.sh [--dry-run]` |
@@ -88,10 +88,16 @@ home wake publishing; it does not change the NYC commute rules or stop GTFS
 maintenance. Automated jobs may exit without any output while away. Use
 `travel-status.sh` to explain a quiet job instead of reporting it as run.
 
-Travel mode does not cancel a phone alarm or an alarm already armed in Home
-Assistant. Ask the owner to check those separately. `travel-clear.sh` resumes
-NYC commute jobs without replaying overdue pings. The home ringer needs a fresh
-successful wake publish to rearm; don't report it as ready before that succeeds.
+Travel is **not** an alarm-off switch. `travel-set.sh` and scheduled publication
+refresh a phone-only wake from destination calendars and local fallback time.
+Interactive publication stays paused. Delivery requires the master on; never
+infer phone registration or playback from a successful plan.
+
+Changing zones or clearing travel retires the old session. Ask the owner to
+check phone and HA alarms separately: an offline phone can keep an alarm until
+its next verified pull. `travel-clear.sh` resumes NYC jobs without replaying
+overdue pings. Report home wakes ready only after a fresh publish and matching
+HA readback.
 
 ### Departure-anchored manual wake
 

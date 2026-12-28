@@ -1,5 +1,19 @@
 # Alarm verification and activation
 
+## Phone-only travel wakes — operator checks, not deployment evidence
+
+1. Keep the master off and Clock backup in place. Verify paired access and
+   fresh `away` status. Check HA suppresses home wake lighting and critical
+   wake fallback independently of naps.
+2. In a coordinated trial, enable the master. Compare the destination-local
+   plan with phone registrations. Verify an eligible snooze and confirmed
+   final dismissal on the phone, with no home wake audio or lighting.
+3. Change zones and check that old actions fail. Turn the master off and
+   verify withdrawal on the phone after a fresh pull. Don't assume an offline
+   phone cleared its alarms.
+4. Clear travel. Verify neither home path resumes on retained values. With
+   the master enabled and fresh HA readback confirmed, check both devices.
+
 ## Explicit manual snoozes
 
 **600-second revision: focused offline checks passed; not deployed.** On 2026-12-16,
