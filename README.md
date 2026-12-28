@@ -409,6 +409,11 @@ attachment after login or compositor exit; audio still works while unavailable. 
 HA stop remains available for naps/legacy wakes and snoozes a window before
 final, but cannot dismiss final. `alarm.stop_on_activity` defaults to true.
 
+The optional [wake socket](docs/alarm-design.md#paired-wake-delivery) lets an
+authorized gateway request a shared snooze or explicitly confirmed dismissal
+of the matching active final. Ordinary phone Stop is local only. Keep the
+Clock backup during verification.
+
 The iPhone/HA layer is configured separately. The integration is maintained in
 the infra repository's `modules/iot/commutecompass-alarm.nix`; the legacy
 `examples/ha/commute_tomorrow_alarm.yaml` alone is **not** sufficient for it.

@@ -26,6 +26,7 @@ deadline D satisfies ``wake == D - first_alarm_lead``)::
     window  *       → final     buffered door deadline D reached (first ring D - 37)
     restart *       → final     missed final recovered through D + 10 min inclusive
     final   ringing             snooze/HA stop ignored, no timeout
+    final   ringing → idle      matching confirmed remote dismissal
     any     *       → idle      desktop activity (publishes window_done_entity),
                                 master switch off, explicit skip/clear
 """
@@ -44,7 +45,9 @@ import subprocess
 import tempfile
 import time as _time
 import wave
+import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -55,6 +58,7 @@ from uuid import uuid4
 
 import httpx
 
+from commutecompass import wake_delivery as delivery
 from commutecompass.alarm_contract import (
     MANUAL_SNOOZE_SECONDS,
     ScheduleError,
@@ -64,6 +68,8 @@ from commutecompass.alarm_contract import (
 )
 from commutecompass.timeutil import logical_day_window, now_nyc, to_nyc
 from commutecompass.travel import TravelError, TravelState, read_travel
+from commutecompass.wake_delivery import Ledger
+from commutecompass.wake_socket import start_wake_socket
 
 if TYPE_CHECKING:
     from commutecompass.bedroom_lighting import BedroomLightingTransport
@@ -110,11 +116,12 @@ class Inputs:
     # Real deadline D for the published commute wake (window mode only).
     deadline_at: datetime | None = None
     deadline_known: bool = False
-    # Local desktop activity (never from HA): the only final-alarm dismissal.
+    # Local desktop activity (never from HA). Remote completion is a separate command.
     activity_at: datetime | None = None
     manual_snoozes: int | None = None
     # Missing/malformed/mismatched legacy helper is unknown, not global policy.
     manual_policy_known: bool = False
+    wake_source: Literal["calendar", "manual", "fallback"] | None = None
 
 
 class HAUnavailable(Exception):
@@ -374,6 +381,7 @@ class DaemonState:
     # A wake silenced due to uncertainty, separate from the live nap scheduler.
     # A snapshot never nests another suspended wake.
     suspended_wake: DaemonState | None = None
+    delivery: Ledger = field(default_factory=Ledger)
 
     def is_done(self, instant: datetime) -> bool:
         return _key(instant) in self.done
@@ -443,18 +451,40 @@ class AlarmCache:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._marker = path.with_name(path.name + ".wake-v1")
+        self.established = False
+
+    @staticmethod
+    def _checksum(ledger: object) -> int:
+        # Detect accidental corruption of a structurally valid ledger, not authentication.
+        return zlib.crc32(json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode())
 
     def load(self) -> DaemonState:
         try:
+            self._marker.stat()
+        except FileNotFoundError:
+            self.established = False
+        except OSError:
+            self.established = True  # Cannot prove this is a legacy cache.
+        else:
+            self.established = True
+        try:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
-            return DaemonState()
+            raw = None
         except (OSError, ValueError) as exc:
             logger.warning("alarm daemon: ignoring unreadable cache %s: %s", self.path, exc)
-            return DaemonState()
+            raw = None
         if not isinstance(raw, dict):
-            return DaemonState()
+            raw = {}
         state = self._decode(raw)
+        if (self.established or "wake_checksum" in raw) and (
+            "wake_delivery" not in raw
+            or raw.get("wake_checksum") != self._checksum(raw["wake_delivery"])
+        ):
+            state = replace(state, delivery=Ledger.blocked())
+        if not state.delivery.available:
+            logger.error("alarm daemon: lost wake history; restore the established cache")
         saved_wake = raw.get("suspended_wake")
         if isinstance(saved_wake, dict):
             try:
@@ -501,6 +531,7 @@ class AlarmCache:
             return validate_manual_snoozes(value) if value is not None else None
 
         return DaemonState(
+            delivery=Ledger.restore(raw["wake_delivery"]) if "wake_delivery" in raw else Ledger(),
             manual_snoozes=count("manual_snoozes") if phase else None,
             pending_manual_snoozes=count("pending_manual_snoozes"),
             accepted_control_at=parse_ha_datetime(raw.get("accepted_control_at")),
@@ -534,6 +565,7 @@ class AlarmCache:
     @staticmethod
     def _encode(state: DaemonState) -> dict[str, Any]:
         return {
+            "wake_delivery": asdict(state.delivery),
             "pending": state.pending.isoformat() if state.pending else None,
             "pending_kind": state.pending_kind,
             "extra_nap_at": state.extra_nap_at.isoformat() if state.extra_nap_at else None,
@@ -570,16 +602,41 @@ class AlarmCache:
         }
 
     def save(self, state: DaemonState) -> None:
+        try:
+            self.save_strict(state)
+        except OSError as exc:
+            logger.warning("alarm daemon: failed to write cache %s: %s", self.path, exc)
+
+    def save_strict(self, state: DaemonState) -> None:
         data = self._encode(state)
         if state.suspended_wake is not None:
             data["suspended_wake"] = self._encode(state.suspended_wake)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data["wake_checksum"] = self._checksum(data["wake_delivery"])
+        # Establish before the first publication. A crash between marker and
+        # cache creation must fail closed, never look like a legacy install.
+        if not self.established:
+            with self._marker.open("ab") as marker:
+                os.fsync(marker.fileno())
+            self._sync_parent()
+            self.established = True
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
+            try:
+                tmp.write(json.dumps(data).encode())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, self.path)
+                self._sync_parent()
+            except BaseException:
+                Path(tmp.name).unlink(missing_ok=True)
+                raise
+
+    def _sync_parent(self) -> None:
+        directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data))
-            os.replace(tmp, self.path)
-        except OSError as exc:
-            logger.warning("alarm daemon: failed to write cache %s: %s", self.path, exc)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 # ─────────── Pure state machine ───────────────────────────────────────────────
@@ -788,13 +845,13 @@ def _window_step(
         state = replace(state, snooze_until=deadline)
 
     if inputs.activity_at is not None:
-        # Desktop activity is the only dismissal, window or final.
+        # Desktop activity is the only poll input that dismisses window or final.
         if state.mode == "ringing":
             actions.append(StopRing("activity"))
         actions += [PublishState("idle"), PublishWindowDone(now)]
         return replace(_idle(state), window_done_pending=now)
     if state.phase == "final":
-        # No snooze, no HA stop, no timeout: ring until the desktop dismisses.
+        # No snooze, no HA stop, no timeout.
         return state
     if _le(deadline, now):
         if state.mode == "ringing":
@@ -1791,6 +1848,10 @@ class AlarmDaemon:
     wake_dismissed_command: str | None = None
     # Local authority, checked every tick independent of HA reachability.
     read_travel_state: Callable[[], TravelState] = TravelState
+    load_publish: Callable[[], dict[str, object] | None] | None = None
+    _io: ThreadPoolExecutor | None = field(default=None, init=False)
+    _inbox: delivery.Inbox = field(default_factory=delivery.Inbox, init=False)
+    _delivery_dirty: bool = field(default=False, init=False)
     _travel_logged: bool = field(default=False, init=False)
     # Process-local only: neither cached ringing nor cached snooze proves cleanup.
     _wake_cleanup: Literal["unknown", "pending", "clean", "blocked"] = field(
@@ -1809,15 +1870,61 @@ class AlarmDaemon:
         # Do not clear HA's failure latch merely because a process restarted.
         self._audio_reported = False if self._audio_healthy else None
 
+    def _await_ha[T](self, operation: Callable[[], T]) -> T:
+        """Only the I/O worker waits on HA; the loop remains the sole state writer."""
+        if self._io is None:
+            return operation()
+        future = self._io.submit(operation)
+        while not future.done():
+            wait([future], timeout=0.05)
+            if not self._running or future.done():
+                break
+            # Use cached desktop authority at a due boundary, even during a
+            # long read or publication. This transition never calls HA itself.
+            if self._boundary_delay() == 0:
+                self._tick(Inputs(ha_ok=False), self._read_travel())
+            if self.wake_ready.is_set():
+                self.drain_wake_commands()
+        return future.result()
+
+    def _boundary_delay(self) -> float:
+        state = self.state
+        deadlines: list[datetime] = []
+        if state.pending_kind == "wake" and state.pending is not None:
+            deadlines.append(state.pending)
+        if state.active_kind == "wake":
+            if state.snooze_until is not None:
+                deadlines.append(state.snooze_until)
+            if state.phase == "window":
+                final = _wake_final_at(state, Inputs(ha_ok=False), self.settings)
+                if final is not None:
+                    deadlines.append(final)
+        if not deadlines:
+            return math.inf
+        now = self.clock().astimezone(UTC)
+        return max(0.0, min((at.astimezone(UTC) - now).total_seconds() for at in deadlines))
+
     def run_once(self) -> float:
-        """One poll; returns seconds to sleep before the next."""
-        now = self.clock()
+        """Read independently; always apply the observation to the latest committed state."""
         travel_before_poll = self._read_travel()
         try:
-            inputs = self.reader()
+            inputs = self._await_ha(self.reader)
         except Exception as exc:  # noqa: BLE001 — cached alarms survive reader failures
             logger.warning("alarm daemon: reader failed: %s", type(exc).__name__)
             inputs = Inputs(ha_ok=False)
+        self._tick(inputs, travel_before_poll)
+        if inputs.ha_ok:
+            revision = self.state.delivery.revision
+            self._publish(self.clock())
+            if revision != self.state.delivery.revision:
+                # A boundary or action overtook a write. Reconcile the new
+                # mode/status without sleeping a full idle poll interval.
+                return 0.0
+        return RINGING_POLL_SECONDS if self.state.mode != "idle" else self.poll_seconds
+
+    def _tick(self, inputs: Inputs, travel_before_poll: TravelState | None) -> None:
+        """Serialized local transition. No HA waits or command dispatch in this section."""
+        now = self.clock()
         if self._activity_pressed is not None:
             inputs = replace(inputs, activity_at=self._activity_pressed)
             self._activity_pressed = None
@@ -1918,8 +2025,26 @@ class AlarmDaemon:
                 actions.insert(0, StartRing(self.state.active, self.state.active_kind,
                                             ring_profile(self.state, self.settings)))
         self.state = _advance_revision(before, self.state)
-        if self.state != before:
-            self.cache.save(self.state)
+        ledger = delivery.project(self.state, self.settings, control_inputs, now,
+                                  discard=discard, source=self._wake_source(control_inputs))
+        # Promote the pending wake identity into desktop session history as well.
+        if (self.state.session and self.state.active_kind == "wake"
+                and not _same_instant(self.state.active, scheduled_before.active)):
+            live = next((s for s in ledger.sessions if s["status"] == "active"), None)
+            if live:
+                self.state = replace(self.state, session=replace(self.state.session, id=live["session_id"]))
+        self.state = replace(self.state, delivery=ledger)
+        self._inbox.snapshot = None
+        try:
+            if self.state != before or self._delivery_dirty or not self.cache.established:
+                self.cache.save_strict(self.state)
+        except OSError:
+            self._delivery_dirty = True
+            logger.warning("alarm daemon: cache unavailable; withholding wake instructions")
+        else:
+            self._delivery_dirty = False
+            if ledger.available:
+                self._inbox.snapshot = ledger, now.astimezone(UTC)
         before_audio = self.state
         for action in actions:
             if isinstance(action, StartRing) and not _same_instant(scheduled_before.active, action.instant):
@@ -1943,8 +2068,6 @@ class AlarmDaemon:
             except Exception:
                 # Bookkeeping must never interrupt audio stop/restore guarantees.
                 logger.exception("alarm daemon: manual wake retirement failed")
-        if inputs.ha_ok:
-            self._reconcile_mode()
         if self._audio_healthy and self.state.mode == "ringing" and self.state.ring_started is not None:
             try:
                 self.player.tick()
@@ -1954,23 +2077,7 @@ class AlarmDaemon:
                 self._audio_healthy = False
                 logger.error("alarm daemon: audio tick failed: %s", exc)
                 self._stop_audio()
-        if (
-            inputs.ha_ok
-            and not blocked
-            and self._window_done_pending is not None
-            and self._safe_callback(
-                "publish_window_done", self.publish_window_done, self._window_done_pending
-            )
-        ):
-            self._window_done_pending = None
-            self.state = replace(self.state, window_done_pending=None)
         if self.state.active != self._handled_pending or not self._audio_healthy:
-            self._handled_pending = None
-        if (
-            inputs.ha_ok
-            and self._handled_pending is not None
-            and self._safe_callback("publish_handled", self.publish_handled, self._handled_pending)
-        ):
             self._handled_pending = None
         if self.state.ring is not None and self.state.mode == "ringing":
             playback: Literal["running", "failed"] = "running" if self._audio_healthy else "failed"
@@ -1980,25 +2087,104 @@ class AlarmDaemon:
         self.state = _advance_revision(before_audio, self.state)
         if self.state != before_audio:
             self.cache.save(self.state)
-        if (
-            inputs.ha_ok
-            and self._audio_reported != self.state.audio_failed
-            and self._safe_callback(
-                "publish_audio_failed", self.publish_audio_failed, self.state.audio_failed
-            )
-        ):
-            self._audio_reported = self.state.audio_failed
-        if inputs.ha_ok and self._audio_healthy and (
+
+    def _publish(self, now: datetime) -> None:
+        # A callback may finish after a command or boundary changed the state.
+        # Acknowledge only what was actually sent; never write back an old snapshot.
+        self._reconcile_mode()
+        done = self._window_done_pending
+        if (self.state.travel_mode == "home" and done is not None
+                and self._safe_callback("publish_window_done", self.publish_window_done, done)
+                and self._window_done_pending is done):
+            self._window_done_pending = None
+            self.state = replace(self.state, window_done_pending=None)
+            self.cache.save(self.state)
+        handled = self._handled_pending
+        if (handled is not None
+                and self._safe_callback("publish_handled", self.publish_handled, handled)
+                and self._handled_pending is handled):
+            self._handled_pending = None
+        failed = self.state.audio_failed
+        if (self._audio_reported != failed
+                and self._safe_callback("publish_audio_failed", self.publish_audio_failed, failed)):
+            self._audio_reported = failed
+        if self._audio_healthy and (
             self._last_heartbeat is None
             or (now.astimezone(UTC) - self._last_heartbeat.astimezone(UTC)).total_seconds() >= self.poll_seconds
         ) and self._safe_callback("heartbeat", self.heartbeat, now):
             self._last_heartbeat = now
-        if inputs.ha_ok and self.publish_status is not None:
-            try:
-                self.publish_status(status_snapshot(self.state, self.clock()))
-            except Exception as exc:  # noqa: BLE001 — advisory export must never gate controls
-                logger.warning("alarm daemon: publish_status failed: %s", type(exc).__name__)
-        return RINGING_POLL_SECONDS if self.state.mode != "idle" else self.poll_seconds
+        if self.publish_status is not None:
+            self._safe_callback("publish_status", self.publish_status,
+                                status_snapshot(self.state, self.clock()))
+
+    def _wake_source(self, inputs: Inputs) -> str | None:
+        if not self.load_publish or not inputs.ha_ok or not inputs.wake_at:
+            return None
+        if (self.state.is_done(inputs.wake_at) and not _same_instant(self.state.active, inputs.wake_at)
+                or format_utc(inputs.wake_at) in self.state.delivery.slots):
+            return None
+        try:
+            published = self.load_publish()
+            if (published and published.get("travel_generation", "") == self.state.travel_generation
+                    and _same_instant(parse_ha_datetime(published.get("wake_at")), inputs.wake_at)
+                    and _same_instant(parse_ha_datetime(published.get("deadline_at")), inputs.deadline_at)):
+                origin = published.get("deadline_source", published.get("source"))
+                if isinstance(origin, str) and origin in ("calendar", "manual", "fallback"):
+                    return origin
+        except Exception:  # noqa: BLE001 — optional provenance must not delay desktop recovery.
+            logger.warning("alarm daemon: wake provenance unavailable")
+        return None
+
+    @property
+    def wake_ready(self) -> Event:
+        return self._inbox.ready
+
+    def handle_wake(self, path: str, installation: str,
+                    body: delivery.Doc | None = None) -> delivery.Reply:
+        return self._inbox.handle(path, installation, body, self.clock().astimezone(UTC))
+
+    def drain_wake_commands(self) -> None:
+        self._inbox.drain(self._execute_wake)
+
+    def _execute_wake(self, command: delivery.Command) -> delivery.Reply:
+        before = self.state
+        snapshot = self._inbox.snapshot
+        travel = self._read_travel()
+        now = self.clock().astimezone(UTC)
+        if (not self._running or snapshot is None or snapshot[0] != before.delivery
+                or travel is None or travel.zone is not None or travel.rearm_pending
+                or travel.generation != before.travel_generation or self._activity_pressed is not None
+                or not snapshot[1] <= now < snapshot[1] + delivery.TTL):
+            return delivery.unavailable()
+        if command.path == "/v1/wake/registration":
+            if before.delivery.pull(command.installation, snapshot[1], now) is None:
+                return delivery.rejected()
+            ledger, reply = delivery.registration(before.delivery, command.installation,
+                                                  command.body, now)
+            updated = replace(before, delivery=ledger)
+        else:
+            updated, reply = delivery.decide_action(before, self.settings, command.installation,
+                                                    command.body, now)
+        if updated == before:
+            return reply
+        if _time.monotonic() >= command.deadline:
+            return delivery.unavailable()
+        self.cache.save_strict(updated)
+        self.state = updated
+        changed = updated.delivery.revision != before.delivery.revision
+        self._inbox.snapshot = updated.delivery, now if changed else snapshot[1]
+        if changed:
+            self._stop_audio()
+            self._handled_pending = None
+            if updated.mode == "idle":
+                self._window_done_pending = updated.window_done_pending
+                self._wake_cleanup = "unknown"
+                if self.retire_manual is not None:
+                    try:
+                        self.retire_manual(Inputs(ha_ok=False), before, updated, now)
+                    except Exception:  # noqa: BLE001 — completion already committed; never replay.
+                        logger.warning("alarm daemon: remote manual retirement failed")
+        return reply
 
     def _read_travel(self) -> TravelState | None:
         """Fail closed: unreadable travel state suppresses wakes for this tick."""
@@ -2051,7 +2237,7 @@ class AlarmDaemon:
     ) -> bool:
         """Optional publishers fail independently without acknowledging their payload."""
         try:
-            return callback(value)
+            return self._await_ha(lambda: callback(value))
         except Exception as exc:  # noqa: BLE001 — local ringing must survive optional HA callbacks
             logger.warning("alarm daemon: %s failed: %s", operation, type(exc).__name__)
             return False
@@ -2059,8 +2245,9 @@ class AlarmDaemon:
     def _reconcile_mode(self) -> None:
         if self._published_mode == self.state.mode:
             return
-        if self._safe_callback("publish_state", self.publish_state, self.state.mode):
-            self._published_mode = self.state.mode
+        mode = self.state.mode
+        if self._safe_callback("publish_state", self.publish_state, mode):
+            self._published_mode = mode
 
     def _stop_audio(self) -> None:
         try:
@@ -2084,6 +2271,8 @@ class AlarmDaemon:
         self._running = False
 
     def run_forever(self) -> None:
+        close_wake = start_wake_socket(self.handle_wake)
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alarm-ha")
         try:
             if self.lighting is not None:
                 try:
@@ -2095,13 +2284,24 @@ class AlarmDaemon:
                 self.activity_monitor.start()
             while self._running:
                 delay = self.run_once()
+                if self.sleep is _time.sleep:
+                    delay = min(delay, self._boundary_delay())
                 # Sleep in short slices so SIGTERM is honoured promptly.
                 remaining = delay
                 while self._running and remaining > 0:
                     chunk = min(1.0, remaining)
-                    self.sleep(chunk)
+                    if self.sleep is _time.sleep:
+                        self.wake_ready.wait(chunk)
+                    else:
+                        self.sleep(chunk)
+                    if self.wake_ready.is_set():
+                        self.drain_wake_commands()
+                        break  # Promptly reconcile mode, completion and HA retries.
                     remaining -= chunk
         finally:
+            self._io.shutdown(wait=False, cancel_futures=True)
+            self._io = None
+            close_wake()
             if self.lighting is not None:
                 self.lighting.stop()
             if self.activity_monitor is not None:
@@ -2162,7 +2362,7 @@ def _retire_manual_control(
             or (terminal.reason == "schedule_cleared" and inputs.wake_known
                 and inputs.wake_at is None)
         )
-        if terminal.reason == "desktop_activity" or explicit_ha_end:
+        if terminal.reason in ("desktop_activity", "remote_confirmed") or explicit_ha_end:
             candidates.append(terminal.original_at)
     for wake in candidates:
         clear_manual_for_wake(config, wake)
@@ -2171,6 +2371,7 @@ def _retire_manual_control(
 def build_daemon(config: Config) -> AlarmDaemon:
     """Wire the real HA reader, PipeWire player and HA write-back."""
     from commutecompass.alarm import require_ha
+    from commutecompass.alarm_state import load_last_publish
     from commutecompass.ha_client import call_service
 
     cfg = config.alarm
@@ -2247,6 +2448,7 @@ def build_daemon(config: Config) -> AlarmDaemon:
 
     return AlarmDaemon(
         read_travel_state=lambda: read_travel(config),
+        load_publish=lambda: load_last_publish(config),
         reader=HAReader(base_url, token, cfg, lighting.observe if lighting is not None else None).read,
         wake_dismissed_command=wake_hook or None,
         lighting=lighting,

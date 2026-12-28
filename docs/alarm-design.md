@@ -43,6 +43,30 @@ Existing iOS Clock and critical-alert behavior is unchanged by this contract
 revision. Compatibility with the new **silent notification intent is OPEN for
 Finn to decide**; do not silently remove or reinterpret those existing layers.
 
+## Paired wake delivery
+
+The optional Linux wake v1 socket is separate from Today. Set
+`COMMUTECOMPASS_WAKE_SOCKET`, `COMMUTECOMPASS_WAKE_GROUP` and
+`COMMUTECOMPASS_WAKE_PEER` only for a trusted gateway that authenticates
+installations and checks grants. Use a dedicated daemon-owned setgid directory
+(mode 2710) with that group. The socket checks the gateway UID. An existing
+socket path blocks startup of this endpoint, not desktop alarms.
+
+The alarm loop commits the session, revision and action result together.
+Shared snooze uses the tap instant plus the supplied 390 or 600 seconds,
+capped at final. Explicit manual budgets always use 600 seconds. Only a
+confirmed dismissal matching the active final can end it remotely; ordinary
+phone Stop does not send a command. Registration compares future ring IDs and
+instants per installation, session and revision. It does not prove playback
+or replace existing Clock confirmation and mismatch monitoring.
+
+Keep the alarm cache and its adjacent `.wake-v1` marker together. Once
+established, a lost cache or damaged wake ledger blocks phone instructions
+and controls without disabling desktop alarms. Do not delete the marker to
+reset ordering. Keep the backup alarm and recover the authoritative history
+before relying on phone delivery. Loss of the entire state directory is not
+distinguishable from a first installation.
+
 ## Data flow
 
 ```

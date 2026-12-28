@@ -238,7 +238,10 @@ def _day_anchor(
     # These reasons require an active wake session; a cancellation or missed
     # candidate can carry a terminal identity without ever starting a session.
     reason, phase = wake.get("reason"), wake.get("phase")
-    if reason == "desktop_activity":
+    if reason == "remote_confirmed":
+        if phase != "final":
+            return None
+    elif reason == "desktop_activity":
         if phase not in ("legacy", "window", "final"):
             return None
     elif reason not in ("legacy_stop", "legacy_timeout") or phase != "legacy":
