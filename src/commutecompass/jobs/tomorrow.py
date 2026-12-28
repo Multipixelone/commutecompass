@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import logging
 import shutil
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from commutecompass.calendar_client import CalendarClient, CalendarFetchError, calendar_occurrences
 from commutecompass.clarification_delivery import observe_window
@@ -45,17 +46,19 @@ from commutecompass.models import (
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class TomorrowReport:
+    chosen: Plan | None = None
+    failure: Literal["calendar", "incomplete", "config", "push", "publish"] | None = None
+
+
 def run(config: Config, *, dry_run: bool = False) -> Plan | None:
-    """Compute tomorrow's earliest prep_at and push it to HA.
+    """Return the chosen plan, independently of HA delivery success."""
+    return run_report(config, dry_run=dry_run).chosen
 
-    Returns the chosen Plan (so the CLI can echo it) or None when nothing
-    was sent: no plan-able events tomorrow, or all plans errored.
 
-    ``dry_run`` skips the HA POST but still computes and logs the choice.
-
-    When ``[alarm].enabled`` the wake alarm is re-published as well, reusing
-    the plans computed here (never fatal; failures are logged).
-    """
+def run_report(config: Config, *, dry_run: bool = False) -> TomorrowReport:
+    """Plan tomorrow and report delivery failures; previews skip both HA writers."""
     if (config.home_assistant.tomorrow.enabled and config.alarm.enabled
             and config.alarm.schedule_contract == "v1"):
         logger.warning(
@@ -77,7 +80,7 @@ def run(config: Config, *, dry_run: bool = False) -> Plan | None:
 def _run(
     config: Config, now: datetime, today_start: datetime, day_start: datetime, day_end: datetime,
     *, dry_run: bool,
-) -> Plan | None:
+) -> TomorrowReport:
     planned: dict[date, list[Plan]] = {}
     observations: list[tuple[list[Plan], datetime, datetime, datetime]] = []
 
@@ -90,7 +93,7 @@ def _run(
 
     plans = fetch(day_start, day_end)
     if plans is None:
-        return None
+        return TomorrowReport(failure="calendar")
     first, last = day_start.astimezone(UTC), day_end.astimezone(UTC)
     owned_plans = [p for p in plans if first <= p.event.start.astimezone(UTC) < last]
     planned[day_start.date()] = owned_plans
@@ -109,7 +112,7 @@ def _run(
         start = today_start if share else early_start.astimezone(day_start.tzinfo)
         current = fetch(start.replace(microsecond=0), day_start)
         if current is None:
-            return None  # Never replace an early target with a later one on partial coverage.
+            return TomorrowReport(failure="calendar")
         if share:
             planned[today_start.date()] = current
         if shortcut_needs_early:
@@ -121,15 +124,20 @@ def _run(
         calendar_occurrences([p.event for p in (*coverage, *owned_plans)])
     except CalendarFetchError:
         logger.warning("tomorrow job: conflicting calendar observations — retaining the alarm")
-        return None
+        return TomorrowReport(failure="calendar")
     if observations:
         store = Store(config.paths.db_path)
         for observation in observations:
             observe_window(store, *observation, initialize_empty=True)
-    chosen = _push_earliest(config, candidates, now_nyc(), dry_run=dry_run)
+    report = _push_earliest(config, candidates, now_nyc(), dry_run=dry_run)
     if config.alarm.enabled and not dry_run:
-        _publish_alarm_safe(config, planned, now)
-    return chosen
+        # Safety publication is independent of legacy delivery and planning gaps.
+        published = _publish_alarm_safe(config, planned, now)
+        if published is None:
+            return TomorrowReport(report.chosen, "config")
+        if not published and report.failure != "config":
+            return TomorrowReport(report.chosen, "publish")
+    return report
 
 
 def preview_config(config: Config, root: Path) -> Config:
@@ -148,14 +156,14 @@ def preview_config(config: Config, root: Path) -> Config:
     return config.model_copy(update={"paths": paths})
 
 
-def _publish_alarm_safe(config: Config, planned: dict[date, list[Plan]], now: datetime) -> None:
+def _publish_alarm_safe(config: Config, planned: dict[date, list[Plan]], now: datetime) -> bool | None:
     """Re-publish using the job's already-planned days; never raises."""
     from commutecompass.alarm import publish_safe
 
     # Do not force a day: an early invocation must preserve today's active wake,
     # while late-night calls must never replace tomorrow's wake with past today.
     # Tomorrow's stdout goes to the journal, not the notification relay.
-    publish_safe(config, planned=planned, now=now, stdout_relay=False)
+    return publish_safe(config, planned=planned, now=now, stdout_relay=False)
 
 
 def plan_window(
@@ -167,13 +175,13 @@ def plan_window(
     as "no events"), else the (possibly empty) list of plans, including
     errored ones.
     """
-    calendar_client = CalendarClient(
-        client_secret_json=config.google_oauth_client_secret_json,
-        token_path=Path(config.paths.oauth_token_path),
-        require_complete=True,
-    )
     events: list[Event] = []
     try:
+        calendar_client = CalendarClient(
+            client_secret_json=config.google_oauth_client_secret_json,
+            token_path=Path(config.paths.oauth_token_path),
+            require_complete=True,
+        )
         events = calendar_client.fetch_events(
             calendars=config.calendars,
             start=day_start,
@@ -183,7 +191,7 @@ def plan_window(
         events = [event for event in calendar_occurrences(events).values()
                   if first <= event.start.astimezone(UTC) < last]
     except Exception as exc:
-        logger.error("tomorrow job: failed to fetch calendar events: %s", exc)
+        logger.error("tomorrow job: failed to fetch calendar events (%s)", type(exc).__name__)
         return None
     logger.info("tomorrow job: fetched %d start-owned events for %s", len(events), day_start.date())
 
@@ -203,7 +211,7 @@ def plan_window(
                 config.home_assistant_token,
             )
         except Exception as exc:
-            logger.warning("HA fetch_zones raised in tomorrow: %s", exc)
+            logger.warning("HA fetch_zones raised in tomorrow (%s)", type(exc).__name__)
             ha_zones = {}
 
     venue_registry = VenueRegistry.load(Path(config.paths.venues_file), config.paths.places_dir)
@@ -223,15 +231,17 @@ def plan_window(
     return plans
 
 
-def _push_earliest(config: Config, plans: list[Plan], now: datetime, *, dry_run: bool) -> Plan | None:
+def _push_earliest(
+    config: Config, plans: list[Plan], now: datetime, *, dry_run: bool,
+) -> TomorrowReport:
     """Pick the earliest prep_at across ``plans`` and push it to HA."""
     if not plans:
         logger.info("tomorrow job: no events tomorrow — nothing to push")
-        return None
+        return TomorrowReport()
 
     if any(p.error is not None or p.prep_at is None for p in plans):
         logger.warning("tomorrow job: incomplete planning — preserving the existing HA alarm")
-        return None
+        return TomorrowReport(failure="incomplete")
 
     earliest = _earliest_prep(plans)
     if earliest is None:
@@ -239,12 +249,12 @@ def _push_earliest(config: Config, plans: list[Plan], now: datetime, *, dry_run:
             "tomorrow job: no plan-able commutes tomorrow (events=%d) — nothing to push",
             len(plans),
         )
-        return None
+        return TomorrowReport()
 
     assert earliest.prep_at is not None
     if earliest.prep_at.astimezone(UTC) <= now.astimezone(UTC):
         logger.warning("tomorrow job: earliest prep has elapsed — preserving the existing HA alarm")
-        return None
+        return TomorrowReport()
     logger.info(
         "tomorrow job: earliest prep_at=%s event=%s (%s)",
         earliest.prep_at.isoformat(),
@@ -254,37 +264,37 @@ def _push_earliest(config: Config, plans: list[Plan], now: datetime, *, dry_run:
 
     if dry_run:
         logger.info("tomorrow job: dry_run — skipping HA push")
-        return earliest
+        return TomorrowReport(earliest)
 
     if not config.home_assistant.tomorrow.enabled:
         logger.info("tomorrow job: [home_assistant.tomorrow] disabled — skipping HA push")
-        return earliest
+        return TomorrowReport(earliest)
 
-    if not (config.home_assistant.base_url and config.home_assistant_token):
-        logger.warning(
-            "tomorrow job: HA base_url or HOME_ASSISTANT_TOKEN missing — skipping HA push"
+    script = config.home_assistant.tomorrow.script
+    if not (config.home_assistant.base_url and config.home_assistant_token
+            and script.count(".") == 1 and all(script.split("."))):
+        logger.warning("tomorrow job: missing HA base URL, token or valid tomorrow script")
+        return TomorrowReport(earliest, "config")
+
+    try:
+        ok = push_tomorrow_alarm(
+            config.home_assistant.base_url,
+            config.home_assistant_token,
+            script,
+            earliest.prep_at,
+            extra_data=config.home_assistant.tomorrow.extra_data,
         )
-        return earliest
-
-    ok = push_tomorrow_alarm(
-        config.home_assistant.base_url,
-        config.home_assistant_token,
-        config.home_assistant.tomorrow.script,
-        earliest.prep_at,
-        extra_data=config.home_assistant.tomorrow.extra_data,
-    )
+    except Exception:
+        ok = False
     if ok:
         logger.info(
             "tomorrow job: pushed alarm %s to HA via %s",
             earliest.prep_at.isoformat(),
             config.home_assistant.tomorrow.script,
         )
-    else:
-        logger.warning(
-            "tomorrow job: HA push failed for %s",
-            config.home_assistant.tomorrow.script,
-        )
-    return earliest
+        return TomorrowReport(earliest)
+    logger.warning("tomorrow job: HA push failed")
+    return TomorrowReport(earliest, "push")
 
 
 def _earliest_prep(plans: list[Plan]) -> Plan | None:
@@ -323,6 +333,6 @@ def _plan_event_safe(
             "tomorrow: plan_event failed for event %s (%s): %s",
             event.id,
             event.title,
-            exc,
+            type(exc).__name__,
         )
-        return Plan(event=event, error=f"internal_error: {exc}")
+        return Plan(event=event, error="internal_error")

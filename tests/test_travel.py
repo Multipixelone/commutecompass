@@ -182,7 +182,7 @@ def test_corrupted_state_fails_closed_everywhere(
 @pytest.mark.parametrize("args,target", [
     (("morning",), "commutecompass.jobs.morning.run"),
     (("poll",), "commutecompass.jobs.poll.run"),
-    (("tomorrow",), "commutecompass.jobs.tomorrow.run"),
+    (("tomorrow",), "commutecompass.jobs.tomorrow.run_report"),
     (("alarm", "publish"), "commutecompass.alarm.publish"),
 ])
 def test_scheduled_jobs_are_silently_paused_while_traveling(
@@ -212,7 +212,7 @@ def test_scheduled_jobs_are_silently_paused_while_traveling(
 
 @pytest.mark.parametrize("args,target", [
     (("refresh",), "commutecompass.jobs.morning.run"),
-    (("tomorrow", "--dry-run"), "commutecompass.jobs.tomorrow.run"),
+    (("tomorrow", "--dry-run"), "commutecompass.jobs.tomorrow.run_report"),
     (("alarm", "publish", "--dry-run"), "commutecompass.alarm.publish"),
     (("alarm", "wake", "--leave", "10am"), "commutecompass.alarm.publish"),
 ])

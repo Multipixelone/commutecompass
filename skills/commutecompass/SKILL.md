@@ -290,7 +290,8 @@ purpose.
   the user before running them on demand if the cause for the user's request is
   unclear.
 - Use `plan-event <selector> --preview` for route questions. `--from <addr>` also previews without saving. Only run `plan-event` without either flag for an explicit replan: success updates the plan and reminders together, including with `--here`. Report failures rather than claiming a new schedule.
-- `digest-preview`, `where`, `config-show`, `mta-alerts`, and `realtime` are reads.
+- `digest-preview`, `where`, `config-show`, `mta-alerts`, and `realtime` are reads. On `mta-alerts` exit 75, relay any returned alerts with the missing-feed warning. Never describe incomplete coverage as an all-clear.
+- `tomorrow.sh` previews only. A calendar failure is not an empty day. If planning is incomplete, report the problem rather than promising an alarm time.
 - `gtfs-refresh` downloads the static subway GTFS (~20 MB) and rebuilds
   `gtfs.db`; it runs daily before `morning` via systemd. Only run it on demand
   when the user asks; the previous index is kept if it fails.

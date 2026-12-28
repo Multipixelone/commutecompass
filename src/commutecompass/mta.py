@@ -82,7 +82,7 @@ def fetch_alerts(
             try:
                 alerts.extend(retry(_do_fetch, label=f"mta_feed({system})"))
             except Exception as exc:  # noqa: BLE001 - one feed failing must not drop others
-                logger.warning("Failed to fetch %s alerts from %s: %s", system, url, exc)
+                logger.warning("Failed to fetch %s alerts (%s)", system, type(exc).__name__)
                 failed_systems.append(system)
 
     finally:

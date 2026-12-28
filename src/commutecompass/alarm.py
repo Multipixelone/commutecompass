@@ -1272,12 +1272,17 @@ def publish_safe(
     planned: Mapping[date, list[Plan]] | None = None,
     now: datetime | None = None,
     stdout_relay: bool = True,
-) -> None:
-    """:func:`publish` for background callers (poll/tomorrow): never raises."""
+) -> bool | None:
+    """Return publication success, or None for invalid HA configuration; never raise."""
     try:
         if stdout_relay:
-            publish(config, store=store, planned=planned, now=now)
+            _, pushed = publish(config, store=store, planned=planned, now=now)
         else:
-            publish(config, store=store, planned=planned, now=now, stdout_relay=False)
+            _, pushed = publish(config, store=store, planned=planned, now=now, stdout_relay=False)
+        return pushed
+    except AlarmConfigError:
+        logger.warning("alarm publish failed: invalid HA configuration")
+        return None
     except Exception as exc:  # noqa: BLE001 — alarm must never break a job
-        logger.warning("alarm publish failed: %s", exc)
+        logger.warning("alarm publish failed (%s)", type(exc).__name__)
+        return False

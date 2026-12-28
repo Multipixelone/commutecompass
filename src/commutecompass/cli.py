@@ -621,12 +621,23 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
     config_path: Path = ctx.obj["config_path"]
     cfg = _load_config(config_path)
 
-    from commutecompass.jobs.tomorrow import run as tomorrow_run
+    from commutecompass.jobs.tomorrow import run_report
 
     with nullcontext() if dry_run else _planning(cfg):
         if _travel_paused(cfg, manual=dry_run):
             return
-        chosen = tomorrow_run(cfg, dry_run=dry_run)
+        report = run_report(cfg, dry_run=dry_run)
+    if report.failure is not None:
+        code, message = {
+            "calendar": (EXIT_TRANSIENT, "Calendar data unavailable or conflicting."),
+            "incomplete": (EXIT_UNRESOLVED, "Tomorrow's commute planning is incomplete."),
+            "config": (EXIT_CONFIG, "Missing or invalid Home Assistant configuration."),
+            "push": (EXIT_TRANSIENT, "Tomorrow's Home Assistant script push failed."),
+            "publish": (EXIT_TRANSIENT, "Wake alarm publication failed."),
+        }[report.failure]
+        click.echo(f"Error: {message}", err=True)
+        sys.exit(code)
+    chosen = report.chosen
     if chosen is None:
         click.echo("No plan-able commutes tomorrow — nothing pushed.")
         return
@@ -1900,8 +1911,8 @@ def mta_alerts(ctx: click.Context) -> None:
             lirr_url=cfg.mta.lirr_alerts_url,
             bus_url=cfg.mta.bus_alerts_url,
         )
-    except Exception as exc:  # noqa: BLE001 - any fetch failure maps to EXIT_TRANSIENT
-        click.echo(f"Error: failed to fetch MTA alerts: {exc}", err=True)
+    except Exception:  # noqa: BLE001 - any fetch failure maps to EXIT_TRANSIENT
+        click.echo("Error: failed to fetch MTA alerts.", err=True)
         sys.exit(EXIT_TRANSIENT)
 
     seen_ids: set[str] = set()
@@ -1914,11 +1925,14 @@ def mta_alerts(ctx: click.Context) -> None:
             seen_ids.add(alert.id)
             matched.append(alert)
 
+    if matched:
+        click.echo(format_alerts_block(matched))
+    failed = list(getattr(fetch_alerts, "last_failed_systems", ()))
+    if failed:
+        click.echo(f"Alert coverage incomplete — unavailable feeds: {', '.join(failed)}.", err=True)
+        sys.exit(EXIT_TRANSIENT)
     if not matched:
         click.echo("No active alerts affect today's commute.")
-        return
-
-    click.echo(format_alerts_block(matched))
 
 
 @cli.command(name="realtime")
