@@ -6,7 +6,7 @@ The home publisher refuses travel (`alarm.py`), the daemon masks home wake input
 
 ## Goals / Non-Goals
 
-Keep one master, one authoritative plan and existing phone grants. Do not infer travel from location, change nap behavior, activate NYC routes, reinterpret manual commands, alter Clock or add another phone protocol.
+Keep one master, one authoritative plan and existing phone grants. Do not infer travel from location, change nap behavior, activate NYC routes, alter Clock or add another phone protocol. Manual wake commands stay available during confirmed travel, with the deadline interpreted in the destination zone and delivered phone-only; their selection semantics (earlier wake wins, `--force`, explicit budget) are unchanged.
 
 ## Decisions
 

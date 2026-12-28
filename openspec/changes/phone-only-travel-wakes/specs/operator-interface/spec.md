@@ -14,8 +14,15 @@
 - **THEN** the job does no work, prints no travel message and exits 0
 
 #### Scenario: Manual command while away
-- **WHEN** an operator runs `refresh` or `alarm wake`, or a skill script sets `COMMUTECOMPASS_INTERACTIVE=1`
+- **WHEN** an operator runs `refresh`, or a skill script sets `COMMUTECOMPASS_INTERACTIVE=1`
 - **THEN** the command explains the pause and exits 0 without running
+
+#### Scenario: Manual wake while away
+- **WHEN** an operator runs `alarm wake` during confirmed travel
+- **THEN** the deadline date and time are interpreted in the travel destination zone and the manual wake is persisted as a phone-only destination session with the requested snooze budget
+- **AND** an earlier destination calendar or fallback wake still wins unless `--force`, exactly as at home
+- **AND** no home publication, audio or lighting input occurs
+- **THEN** on unreadable travel state the command exits 75 without saving intent
 
 #### Scenario: Damaged travel state
 - **WHEN** the travel state file is invalid
