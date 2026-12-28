@@ -10,6 +10,10 @@ No TCP listener or implicit alarm job is enabled. The separate
 `commutecompass-today` command also accepts `--config`, `--socket-path` and
 `--reader-group`; outside systemd, create the owning private directory first.
 
+For availability searches, activity assessments, checklist timing and opt-in
+journey context, see the [private companion socket](../../../docs/companion.md).
+These are separate reads, not fields in Today or the plan.
+
 ### Optional NYC weather advice
 
 To suggest a raincoat or extra layer for scheduled trips, add this table to the service TOML. Omit it to leave advice off.

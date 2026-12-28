@@ -6,6 +6,7 @@ import os
 import pickle
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tomllib
@@ -470,6 +471,37 @@ def _read_today_settings(
     return result, goal, policy
 
 
+class CompanionPolicy:
+    """Pin the startup file; a changed or inaccessible policy requires restart."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._revoked = Event()
+        self._startup = self._identity()
+        if self._startup is None:
+            self._revoked.set()
+
+    def _identity(self) -> tuple[int, ...] | None:
+        try:
+            # Opening checks read permission; nonblocking avoids waiting on a
+            # replacement FIFO. Never read or retain config contents on GET.
+            fd = os.open(self._path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+            try:
+                info = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_mode & 0o444:
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        except OSError:
+            return None
+        return None
+
+    def __call__(self) -> bool:
+        if not self._revoked.is_set() and self._identity() != self._startup:
+            self._revoked.set()
+        return not self._revoked.is_set()
+
+
 def _run(
     args: argparse.Namespace, config: Config, *, sleep_goal_minutes: int,
     weather_policy: WeatherPolicy | None = None, blocks_calendar_id: str | None = None,
@@ -523,6 +555,20 @@ def _run(
     with ExitStack() as resources:
         resources.enter_context(server)
         resources.callback(stop_weather)
+        companion = None
+        if getattr(args, "companion_socket", None):
+            from .companion import Companion
+            from .companion_server import CompanionServer
+
+            companion = Companion(
+                store, _clock, journey_context=args.journey_context, evening_hour=args.evening_hour,
+                policy_current=args.companion_policy,
+            )
+            resources.callback(companion.close)
+            resources.enter_context(CompanionServer(
+                Path(args.companion_socket), companion, reader_gid=reader_gid,
+            ))
+            companion.start(config, args.companion_leads, blocks_calendar_id)
         while not stopping.is_set():
             started = monotonic()
             # Cleared before reading, so a block created during the read asks again.
@@ -554,11 +600,16 @@ def _run(
                     weather.forecasts() if weather is not None and not context.traveling
                     else (None, None)
                 )
-                store.publish(
+                snapshot = store.publish(
                     context.timezone, result.sources, alarm=result.alarm,
                     weather_forecast=forecast, advice_forecast=hourly, context=collected,
                     details=result.details, blocks=result.blocks,
                 )
+                if companion is not None:
+                    try:
+                        companion.publish_today(snapshot, result.sources)
+                    except Exception:  # noqa: BLE001 - independent optional evidence
+                        print("Companion refresh unavailable", file=sys.stderr)
             except Exception:  # noqa: BLE001 - preserve old expiry if a publication fails
                 print("Today refresh unavailable", file=sys.stderr)
             _wait_for_refresh(store, context, stopping, block_created, started)
@@ -591,16 +642,26 @@ def main() -> int:
     parser.add_argument("--config", default="/etc/commutecompass/config.toml")
     parser.add_argument("--socket-path", default="/run/commutecompass/today.sock")
     parser.add_argument("--reader-group")
+    parser.add_argument("--companion-socket", help="separate private read-only socket path")
+    parser.add_argument("--journey-context", action="store_true", help="enable passive HA evidence")
+    parser.add_argument("--evening-hour", type=int, choices=range(17, 24), default=20,
+                        help="preceding evening hour in New York (default: 20)")
     parser.add_argument("--revision-state", default=None)
     workers = parser.add_mutually_exclusive_group()
     workers.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     workers.add_argument("--weather-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.journey_context and not args.companion_socket:
+        parser.error("--journey-context requires --companion-socket")
+    if args.companion_socket and Path(args.companion_socket) == Path(args.socket_path):
+        parser.error("--companion-socket must differ from --socket-path")
     try:
         if args.weather_worker:
             write_weather_response(sys.stdout.buffer)
             return 0
         path = Path(args.config)
+        if args.companion_socket and not args.worker:
+            args.companion_policy = CompanionPolicy(path)
         if args.worker:
             leads, sleep_goal_minutes = _parse_leads(path)
             weather_policy = None
@@ -620,6 +681,10 @@ def main() -> int:
             ))
             sys.stdout.buffer.write(payload)
         else:
+            if args.companion_socket:
+                args.companion_leads = leads
+                if not args.companion_policy():
+                    print("Companion policy unavailable until restart", file=sys.stderr)
             _run(
                 args, config, sleep_goal_minutes=sleep_goal_minutes, weather_policy=weather_policy,
                 blocks_calendar_id=blocks_calendar_id,
