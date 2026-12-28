@@ -324,4 +324,4 @@ failure modes without parsing log output:
 | 65   | Subject not found (no plan / event / location row).        |
 | 66   | Data could not be resolved (no current location, no route, prep/leave missing). |
 | 75   | Transient failure: job lock held by another process, a calendar refresh or morning/poll SQLite operation failed, or an external API/feed is down (e.g. `gtfs-refresh` could fetch neither the supplemented nor the regular subway GTFS); retry next cycle. |
-| 78   | Config error (missing env var, malformed TOML, or a `config set` edit that would leave an invalid config; for `gtfs-refresh`, the vendored stop allowlist does not match the feed — needs a reviewed allowlist change, do not retry). |
+| 78   | Config error (missing env var, malformed TOML, or a `config set`, `unset`, or `reset` edit that would leave an invalid config; for `gtfs-refresh`, the vendored stop allowlist does not match the feed — needs a reviewed allowlist change, do not retry). |

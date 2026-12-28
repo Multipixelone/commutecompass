@@ -669,7 +669,7 @@ def _coerce_int(value: str) -> int:
     try:
         return int(value)
     except ValueError as exc:
-        raise ValueError(f"expected an integer, got {value!r}") from exc
+        raise ValueError("expected an integer") from exc
 
 
 def _coerce_hhmm(value: str) -> str:
@@ -677,13 +677,13 @@ def _coerce_hhmm(value: str) -> str:
     try:
         parsed = datetime.strptime(value, "%H:%M").time()
     except ValueError as exc:
-        raise ValueError(f"expected HH:MM time (e.g. 06:00), got {value!r}") from exc
+        raise ValueError("expected HH:MM time (e.g. 06:00)") from exc
     return parsed.strftime("%H:%M")
 
 
 def _coerce_notify_mode(value: str) -> str:
     if value not in ("stdout", "telegram"):
-        raise ValueError(f"notify.mode must be 'stdout' or 'telegram', got {value!r}")
+        raise ValueError("notify.mode must be 'stdout' or 'telegram'")
     return value
 
 
@@ -695,7 +695,7 @@ def _coerce_bool(value: str) -> bool:
         return True
     if v in falsy:
         return False
-    raise ValueError(f"expected a boolean (true/false), got {value!r}")
+    raise ValueError("expected a boolean (true/false)")
 
 
 CONFIG_SET_ALLOWLIST: dict[str, Any] = {
@@ -754,31 +754,45 @@ def _split_dotted(dotted_key: str) -> tuple[list[str], str]:
     return parts[:-1], parts[-1]
 
 
-def _walk_or_create(doc: Any, path_parts: list[str]) -> Any:
-    """Walk into ``doc`` along ``path_parts``, creating empty tables as needed."""
+def _edit_table(doc: Any, path_parts: list[str], *, create: bool = False) -> Any:
+    """Walk table parents, distinguishing missing sections from invalid ones."""
+    from collections.abc import Mapping
+
     import tomlkit
 
     node = doc
-    for p in path_parts:
-        sub = node.get(p) if hasattr(node, "get") else None
-        if sub is None:
-            sub = tomlkit.table()
-            node[p] = sub
-        node = sub
+    for part in path_parts:
+        if part not in node:
+            if not create:
+                return None
+            node[part] = tomlkit.table()
+        node = node[part]
+        if not isinstance(node, Mapping):
+            raise ConfigSetValidationError(f"Invalid config: {part}: expected section/table")
     return node
 
 
-def _walk_or_none(doc: Any, path_parts: list[str]) -> Any:
-    """Walk into ``doc`` along ``path_parts``; return None if any segment is missing."""
-    node = doc
-    for p in path_parts:
-        if not hasattr(node, "get"):
-            return None
-        sub = node.get(p)
-        if sub is None:
-            return None
-        node = sub
-    return node
+def _read_edit_document(path: Path) -> Any:
+    import tomlkit
+    from tomlkit.exceptions import TOMLKitError
+
+    try:
+        doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    except (TOMLKitError, ValueError, OverflowError, RecursionError):
+        raise ConfigSetValidationError("Invalid TOML config file") from None
+
+    # Check before any edit can remove the evidence of a conflicting alias.
+    window = _edit_table(doc, ["alarm", "window"])
+    if (
+        window is not None
+        and "calendar_advance_minutes" in window
+        and "prep_advance_minutes" in window
+        and window["prep_advance_minutes"] != window["calendar_advance_minutes"]
+    ):
+        raise ConfigSetValidationError(
+            "alarm.window.prep_advance_minutes conflicts with calendar_advance_minutes"
+        )
+    return doc
 
 
 def _canonical_edit_key(doc: Any, dotted_key: str) -> str:
@@ -786,14 +800,9 @@ def _canonical_edit_key(doc: Any, dotted_key: str) -> str:
     canonical = "alarm.window.prep_advance_minutes"
     if dotted_key not in (canonical, "alarm.window.calendar_advance_minutes"):
         return dotted_key
-    node = _walk_or_none(doc, ["alarm", "window"])
+    node = _edit_table(doc, ["alarm", "window"])
     if node is not None and "calendar_advance_minutes" in node:
-        legacy = node["calendar_advance_minutes"]
-        if "prep_advance_minutes" in node and node["prep_advance_minutes"] != legacy:
-            raise ConfigSetValidationError(
-                "alarm.window.prep_advance_minutes conflicts with calendar_advance_minutes"
-            )
-        node["prep_advance_minutes"] = legacy
+        node["prep_advance_minutes"] = node["calendar_advance_minutes"]
         del node["calendar_advance_minutes"]
     return canonical
 
@@ -834,16 +843,17 @@ def update_config_field(toml_path: Path, dotted_key: str, value: str) -> Any:
     except ValueError as exc:
         raise ConfigSetError(str(exc)) from exc
 
-    # Import locally so test environments without tomlkit don't pay the cost.
-    import tomlkit
-
-    with open(toml_path, encoding="utf-8") as fh:
-        doc = tomlkit.parse(fh.read())
-
+    doc = _read_edit_document(toml_path)
     dotted_key = _canonical_edit_key(doc, dotted_key)
     path_parts, leaf = _split_dotted(dotted_key)
-    node = _walk_or_create(doc, path_parts)
+    node = _edit_table(doc, path_parts, create=True)
     node[leaf] = coerced
+    _publish_config_edit(toml_path, doc)
+    return coerced
+
+
+def _publish_config_edit(toml_path: Path, doc: Any) -> None:
+    import tomlkit
 
     # Validate the entire edited document before touching disk. Credentials are
     # environment-only and default empty here; editing does not require them.
@@ -851,12 +861,10 @@ def update_config_field(toml_path: Path, dotted_key: str, value: str) -> Any:
         Config.model_validate(doc.unwrap())
     except ValidationError as exc:
         raise ConfigSetValidationError(format_validation_error(exc)) from None
-    except ConfigError as exc:
-        raise ConfigSetValidationError(str(exc)) from None
+    except ConfigError:
+        raise ConfigSetValidationError("Invalid config") from None
 
     _atomic_write_config(toml_path, tomlkit.dumps(doc))
-
-    return coerced
 
 
 def delete_config_field(toml_path: Path, dotted_key: str) -> bool:
@@ -873,39 +881,35 @@ def delete_config_field(toml_path: Path, dotted_key: str) -> bool:
             f"{dotted_key!r} is not unsettable from `config unset`. Allowed: {allowed}"
         )
 
-    import tomlkit
-
-    with open(toml_path, encoding="utf-8") as fh:
-        doc = tomlkit.parse(fh.read())
-
+    doc = _read_edit_document(toml_path)
     dotted_key = _canonical_edit_key(doc, dotted_key)
     path_parts, leaf = _split_dotted(dotted_key)
-    node = _walk_or_none(doc, path_parts)
+    node = _edit_table(doc, path_parts)
     if node is None or leaf not in node:
         return False
     del node[leaf]
-
-    _atomic_write_config(toml_path, tomlkit.dumps(doc))
+    _publish_config_edit(toml_path, doc)
     return True
 
 
 def list_overridden_allowlist_keys(toml_path: Path) -> list[str]:
-    """Return every allowlisted dotted key currently present in ``toml_path``.
+    """Return every allowlisted dotted key currently present in ``toml_path``."""
+    return reset_config_fields(toml_path, preview=True)
 
-    Used by ``config reset`` to preview what would be removed before the user
-    confirms with ``--yes``.
-    """
-    import tomlkit
 
-    with open(toml_path, encoding="utf-8") as fh:
-        doc = tomlkit.parse(fh.read())
-
+def reset_config_fields(toml_path: Path, *, preview: bool) -> list[str]:
+    """Preview or remove all overrides from one snapshot, publishing at most once."""
+    doc = _read_edit_document(toml_path)
     present: list[str] = []
     for key in CONFIG_SET_ALLOWLIST:
         path_parts, leaf = _split_dotted(key)
-        node = _walk_or_none(doc, path_parts)
-        if node is not None and hasattr(node, "get") and leaf in node:
+        node = _edit_table(doc, path_parts)
+        if node is not None and leaf in node:
             present.append(key)
+            if not preview:
+                del node[leaf]
+    if present and not preview:
+        _publish_config_edit(toml_path, doc)
     return present
 
 

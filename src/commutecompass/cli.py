@@ -1541,8 +1541,8 @@ def config_set(ctx: click.Context, key: str, value: str) -> None:
     except ConfigSetError as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(EXIT_USAGE)
-    except OSError as exc:
-        click.echo(f"Error writing {config_path}: {exc}", err=True)
+    except OSError:
+        click.echo("Error: cannot read or replace config file", err=True)
         sys.exit(EXIT_CONFIG)
     click.echo(f"{key} = {coerced!r}")
     if key in EXTERNALLY_SCHEDULED_KEYS:
@@ -1563,16 +1563,19 @@ def config_unset(ctx: click.Context, key: str) -> None:
     ``scheduling.quiet_hours_start`` and ``...end`` turns off quiet hours
     without the "set a 1-minute window" hack.
     """
-    from commutecompass.config import ConfigSetError, delete_config_field
+    from commutecompass.config import ConfigSetError, ConfigSetValidationError, delete_config_field
 
     config_path: Path = ctx.obj["config_path"]
     try:
         removed = delete_config_field(config_path, key)
+    except ConfigSetValidationError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(EXIT_CONFIG)
     except ConfigSetError as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(EXIT_USAGE)
-    except OSError as exc:
-        click.echo(f"Error writing {config_path}: {exc}", err=True)
+    except OSError:
+        click.echo("Error: cannot read or replace config file", err=True)
         sys.exit(EXIT_CONFIG)
     if removed:
         click.echo(f"unset {key} (now using schema default)")
@@ -1594,17 +1597,16 @@ def config_reset(ctx: click.Context, yes: bool) -> None:
     The non-allowlisted blocks (``[origin]``, ``[paths]``, ``[[calendars]]``,
     MTA URLs, secrets) are NEVER touched.
     """
-    from commutecompass.config import (
-        ConfigSetError,
-        delete_config_field,
-        list_overridden_allowlist_keys,
-    )
+    from commutecompass.config import ConfigSetValidationError, reset_config_fields
 
     config_path: Path = ctx.obj["config_path"]
     try:
-        present = list_overridden_allowlist_keys(config_path)
-    except OSError as exc:
-        click.echo(f"Error reading {config_path}: {exc}", err=True)
+        present = reset_config_fields(config_path, preview=not yes)
+    except ConfigSetValidationError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(EXIT_CONFIG)
+    except OSError:
+        click.echo("Error: cannot read or replace config file", err=True)
         sys.exit(EXIT_CONFIG)
 
     if not present:
@@ -1617,15 +1619,7 @@ def config_reset(ctx: click.Context, yes: bool) -> None:
             click.echo(f"  {k}")
         sys.exit(EXIT_USAGE)
 
-    removed = 0
-    for k in present:
-        try:
-            if delete_config_field(config_path, k):
-                removed += 1
-        except (ConfigSetError, OSError) as exc:
-            click.echo(f"Error removing {k}: {exc}", err=True)
-            sys.exit(EXIT_CONFIG)
-    click.echo(f"Removed {removed} override(s); defaults now in effect.")
+    click.echo(f"Removed {len(present)} override(s); defaults now in effect.")
 
 
 # ─────────── snooze / mute / unmute / undo / mta-alerts ──────────────────────

@@ -1035,20 +1035,12 @@ class TestDeleteConfigField:
         p.write_text(body)
         return p
 
-    def test_delete_removes_leaf_and_keeps_siblings(self, tmp_path: Path) -> None:
+    def test_delete_removes_leaf_and_keeps_siblings(self, minimal_toml: Path) -> None:
         from commutecompass.config import delete_config_field
 
-        p = self._write(
-            tmp_path,
-            """\
-[scheduling]
-quiet_hours_start = "22:00"
-quiet_hours_end = "07:00"
-""",
-        )
-        removed = delete_config_field(p, "scheduling.quiet_hours_start")
+        removed = delete_config_field(minimal_toml, "scheduling.quiet_hours_start")
         assert removed is True
-        body = p.read_text()
+        body = minimal_toml.read_text()
         assert "quiet_hours_start" not in body
         assert "quiet_hours_end" in body
 
@@ -1065,20 +1057,14 @@ quiet_hours_end = "07:00"
         with pytest.raises(ConfigSetError):
             delete_config_field(p, "telegram_bot_token")
 
-    def test_delete_nested_key_walks_subsections(self, tmp_path: Path) -> None:
+    def test_delete_nested_key_walks_subsections(self, minimal_toml: Path) -> None:
         """Three-level keys like ``home_assistant.alarm.enabled`` walk subsections."""
         from commutecompass.config import delete_config_field
 
-        p = self._write(
-            tmp_path,
-            """\
-[home_assistant.alarm]
-enabled = true
-service = "script.boom"
-""",
-        )
-        assert delete_config_field(p, "home_assistant.alarm.enabled") is True
-        body = p.read_text()
+        with minimal_toml.open("a") as file:
+            file.write('\n[home_assistant.alarm]\nenabled = true\nservice = "script.boom"\n')
+        assert delete_config_field(minimal_toml, "home_assistant.alarm.enabled") is True
+        body = minimal_toml.read_text()
         assert "enabled" not in body
         # Sibling field on the same subtable must be preserved.
         assert "script.boom" in body

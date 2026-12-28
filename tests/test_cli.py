@@ -1947,22 +1947,19 @@ class TestMtaAlertsCommand:
 # ─────────── config unset / reset ─────────────────────────────────────────────
 
 
-class TestConfigUnset:
-    def _toml_with_quiet_hours(self, tmp_path: Path) -> Path:
-        p = tmp_path / "config.toml"
-        p.write_text(
-            """\
-[scheduling]
-quiet_hours_start = "22:00"
-quiet_hours_end = "07:00"
-"""
-        )
-        return p
+def _with_quiet_hours(path: Path) -> Path:
+    path.write_text(path.read_text().replace(
+        "[scheduling]\n",
+        '[scheduling]\nquiet_hours_start = "22:00"\nquiet_hours_end = "07:00"\n',
+    ))
+    return path
 
+
+class TestConfigUnset:
     def test_unset_removes_key_from_toml(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, synthetic_config: Path
     ) -> None:
-        p = self._toml_with_quiet_hours(tmp_path)
+        p = _with_quiet_hours(synthetic_config)
         result = runner.invoke(
             cli, ["--config", str(p), "config", "unset", "scheduling.quiet_hours_start"]
         )
@@ -1972,11 +1969,11 @@ quiet_hours_end = "07:00"
         assert "quiet_hours_end" in body  # other key untouched
 
     def test_unset_unknown_key_rejected(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, synthetic_config: Path
     ) -> None:
         from commutecompass.cli import EXIT_USAGE
 
-        p = self._toml_with_quiet_hours(tmp_path)
+        p = _with_quiet_hours(synthetic_config)
         result = runner.invoke(
             cli, ["--config", str(p), "config", "unset", "secret.thing"]
         )
@@ -1995,26 +1992,18 @@ quiet_hours_end = "07:00"
 
 
 class TestConfigReset:
-    def _toml_with_overrides(self, tmp_path: Path) -> Path:
-        p = tmp_path / "config.toml"
-        p.write_text(
-            """\
-[prep]
-prep_minutes = 30
-
-[scheduling]
-quiet_hours_start = "22:00"
-quiet_hours_end = "07:00"
-"""
-        )
+    @pytest.fixture
+    def overrides(self, synthetic_config: Path) -> Path:
+        p = _with_quiet_hours(synthetic_config)
+        p.write_text(p.read_text().replace("prep_minutes = 20", "prep_minutes = 30"))
         return p
 
     def test_reset_without_yes_lists_overrides_and_refuses(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, overrides: Path
     ) -> None:
         from commutecompass.cli import EXIT_USAGE
 
-        p = self._toml_with_overrides(tmp_path)
+        p = overrides
         result = runner.invoke(cli, ["--config", str(p), "config", "reset"])
         assert result.exit_code == EXIT_USAGE
         assert "prep.prep_minutes" in result.output
@@ -2023,9 +2012,9 @@ quiet_hours_end = "07:00"
         assert "prep_minutes = 30" in body
 
     def test_reset_with_yes_removes_all_allowlisted_overrides(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, overrides: Path
     ) -> None:
-        p = self._toml_with_overrides(tmp_path)
+        p = overrides
         result = runner.invoke(
             cli, ["--config", str(p), "config", "reset", "--yes"]
         )
