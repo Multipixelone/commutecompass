@@ -9,7 +9,7 @@
 
 - [x] 2.1 Test and implement silent pending and active sessions, registration, protected final, snooze, confirmed dismissal and crash recovery in the daemon and paired ledger. Assert no home audio, wake acknowledgement or lighting inputs.
 - [x] 2.2 Verify explicit disable, skip, travel uncertainty, stale commands, destination changes and return with failed then successful home rearm. Preserve independent naps and normal home playback.
-- [ ] 2.3 Update travel, HA and operator documentation. Run affected pytest targets, lint, type checks, strict change validation and synthetic gateway integration on Linux.
+- [x] 2.3 Update travel, HA and operator documentation. Run affected pytest targets, lint, type checks, strict change validation and synthetic gateway integration on Linux.
 
 ## 3. Link rollout and evidence
 
