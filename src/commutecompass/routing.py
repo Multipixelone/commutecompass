@@ -412,8 +412,15 @@ def _attach_bridge_identity(route: Route, gtfs_db_path: str) -> Route:
         return route
 
 
+def _route_score(route: Route) -> float:
+    # At equal duration, one transfer costs three minutes of walking.
+    walking = sum(leg.duration_seconds for leg in route.legs if leg.mode == "WALKING")
+    return walking + 180 * route.transfers + 0.1 * route.total_duration_seconds
+
+
 def _parse_route(
     response: dict[str, Any], *, gtfs_db_path: str = "", request_time: datetime | None = None,
+    enforce_target: bool = False, enrich: bool = True,
 ) -> Route | None:
     """Parse a Google Directions API response into a Route.
 
@@ -445,11 +452,13 @@ def _parse_route(
         if display is None:
             continue
         depart_at, arrive_at = display
+        deadline = request_time.timestamp() if enforce_target and request_time is not None else None
+        if deadline is not None and arrive_at.timestamp() > deadline:
+            continue
         assert timing.duration_seconds is not None
         total_duration = int(timing.duration_seconds)
 
         transit_legs: list[TransitLeg] = []
-        total_walk_seconds = 0
         transfers = 0
         prev_was_transit = False
         malformed_step = False
@@ -475,16 +484,23 @@ def _parse_route(
                 if transit_leg is None:
                     continue
 
+                # A duration-only overall result can still contain an explicit
+                # train arrival. Never compare a synthesized step timestamp.
+                if deadline is not None and transit_leg.mode == "TRANSIT":
+                    details = step.get("transit_details")
+                    if isinstance(details, dict):
+                        arrival = _provider_time(details.get("arrival_time"))
+                        if arrival is not None and arrival.timestamp() > deadline:
+                            malformed_step = True
+                            break
                 fallback_at = transit_leg.arrive_at
                 transit_legs.append(transit_leg)
 
-                if transit_leg.mode == "WALKING":
-                    total_walk_seconds += transit_leg.duration_seconds
-                elif transit_leg.mode == "TRANSIT":
+                if transit_leg.mode == "TRANSIT":
                     if prev_was_transit:
                         transfers += 1
                     prev_was_transit = True
-                else:
+                elif transit_leg.mode != "WALKING":
                     prev_was_transit = False
 
             if malformed_step:
@@ -495,13 +511,26 @@ def _parse_route(
 
         # Overall display times were derived only from this candidate's validated
         # endpoints/duration, never from nested transit processing-time placeholders.
-        fare = route.get("fare", {})
         fare_cents = None
-        if fare:
+        if "fare" in route:
+            fare = route["fare"]
+            if not isinstance(fare, dict):
+                continue
             fare_value = fare.get("value")
-            if fare_value is not None:
-                # Convert to cents, assuming fare is in the local currency
-                fare_cents = int(fare_value * 100)
+            if (
+                not isinstance(fare_value, (int, float))
+                or isinstance(fare_value, bool)
+                or fare_value < 0
+            ):
+                continue
+            try:
+                cents = fare_value * 100
+                if not math.isfinite(cents):
+                    continue
+                fare_cents = int(cents)
+            except OverflowError:
+                # An oversized integer can overflow isfinite's float conversion.
+                continue
 
         route_obj = Route(
             legs=transit_legs,
@@ -514,16 +543,15 @@ def _parse_route(
             provider_route_index=route_index,
         )
 
-        # At equal duration, one transfer costs three minutes of walking.
-        score = total_walk_seconds + 180 * transfers + 0.1 * total_duration
+        score = _route_score(route_obj)
 
         if score < best_score:
             best_score = score
             best_route = route_obj
 
-    if best_route is not None:
+    if best_route is not None and enrich:
         return _attach_bridge_identity(best_route, gtfs_db_path)
-    return None
+    return best_route
 
 
 def plan_route(
@@ -576,7 +604,10 @@ def plan_route(
             data = response.json()
         if not isinstance(data, dict):
             return None
-        return _parse_route(data, gtfs_db_path=gtfs_db_path, request_time=arrival_time)
+        return _parse_route(
+            data, gtfs_db_path=gtfs_db_path, request_time=arrival_time,
+            enforce_target=bool(destination.timing.arrival_lead_minutes),
+        )
     except httpx.HTTPError:
         return None
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as exc:

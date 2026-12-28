@@ -11,8 +11,14 @@ from tempfile import TemporaryDirectory
 
 from commutecompass.clarification import _lookup
 from commutecompass.config import Config
-from commutecompass.models import Event, Origin, Plan, ResolvedLocation
-from commutecompass.planner import classify_event, get_effective_mode, remote_plan, routed_plan
+from commutecompass.models import Event, Origin, PlaceTiming, Plan, ResolvedLocation
+from commutecompass.planner import (
+    arrival_target,
+    classify_event,
+    get_effective_mode,
+    remote_plan,
+    routed_plan,
+)
 from commutecompass.realtime import RealtimeDelay
 from commutecompass.resolver import _is_placeholder
 from commutecompass.routing import plan_route
@@ -137,6 +143,8 @@ def _matches_policy(
     place = venues.match_place(raw)
     # A live HA zone precedes a note of the same name, so it is not a mismatch.
     zoned = resolved.source == "ha_zone" and place is not None
+    if resolved.timing != (place.timing if place is not None and not zoned else PlaceTiming()):
+        return False
     venue = venues.match(raw) if not zoned else None
     if venue is not None and (venue.kind, venue.value, venue.lat, venue.lon) != (
         resolved.kind, resolved.value, resolved.lat, resolved.lon,
@@ -212,7 +220,7 @@ def _fresh_plan(
         return None
     origin = Origin.model_validate(config.origin.model_dump())
     route = plan_route(
-        origin, resolved, event.start,
+        origin, resolved, arrival_target(event, resolved),
         event.mode_override or get_effective_mode(event.location_effective or "", config) or "transit",
         config.google_maps_api_key,
     )

@@ -125,6 +125,8 @@ class VenueRegistry:
             try:
                 # Inject source since YAML doesn't include it (always known_venues)
                 item["resolves_to"]["source"] = "known_venues"
+                # Timing belongs only to a winning Markdown note.
+                item["resolves_to"].pop("timing", None)
                 entries.append(VenueEntry.model_validate(item))
             except (ValidationError, LookupError, TypeError):
                 raise ValueError(f"Invalid venue entry {number} in the venues file") from None

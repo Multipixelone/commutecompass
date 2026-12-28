@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from commutecompass.geocode import GeocodeResult
-from commutecompass.models import ResolvedLocation, ZoneInfo
+from commutecompass.models import PlaceTiming, ResolvedLocation, ZoneInfo
 from commutecompass.venues import VenueRegistry
 
 if TYPE_CHECKING:
@@ -120,6 +120,8 @@ def resolve(
         cached = store.get_geocode(raw)
     if cached is not None:
         log.debug("resolver: cache hit for %r", raw)
+        if cached.timing != PlaceTiming():
+            return cached.model_copy(update={"timing": PlaceTiming()})
         return cached
 
     # ── Step 3: venue match ─────────────────────────────────────────────────────

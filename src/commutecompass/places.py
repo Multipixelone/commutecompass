@@ -22,7 +22,7 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
-from commutecompass.models import ResolvedLocation
+from commutecompass.models import PlaceTiming, ResolvedLocation
 
 log = logging.getLogger(__name__)
 
@@ -81,6 +81,22 @@ def _properties(text: str) -> dict[str, object]:
     if not isinstance(loaded, dict) or not all(isinstance(key, str) for key in loaded):
         raise _Malformed
     return {key.casefold(): value for key, value in loaded.items()}
+
+
+def _timing(props: dict[str, object], problems: Counter[str]) -> PlaceTiming:
+    def minutes(key: str) -> int | None:
+        value = props.get(key)
+        if type(value) is int and 0 <= value <= 240:
+            return value
+        if key in props:
+            problems[f"unusable {key}"] += 1
+        return None
+
+    return PlaceTiming(
+        entry_minutes=minutes("entry_minutes") or 0,
+        arrival_buffer_minutes=minutes("arrival_buffer_minutes") or 0,
+        prep_minutes=minutes("prep_minutes"),
+    )
 
 
 def _text(value: object) -> str | None:
@@ -187,7 +203,7 @@ def read_places(folder: Path) -> list[PlaceNote]:
                     unicodedata.normalize("NFC", alias) for alias in aliases[:MAX_ALIASES]
                     if isinstance(alias, str) and len(alias) <= MAX_TEXT_CHARS
                 ),
-                resolves_to=destination,
+                resolves_to=destination.model_copy(update={"timing": _timing(props, problems)}),
             ))
     except OSError as exc:
         # A partial listing could hide a name clash; do not guess from it.

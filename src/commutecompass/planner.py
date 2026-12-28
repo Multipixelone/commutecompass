@@ -218,6 +218,13 @@ def remote_plan(event: Event, config: Config) -> Plan:
 
 
 
+def arrival_target(event: Event, resolved: ResolvedLocation) -> datetime:
+    """Reserve only the access beyond the routed endpoint, plus spare time."""
+    return datetime.fromtimestamp(
+        event.start.timestamp() - resolved.timing.arrival_lead_minutes * 60, tz=event.start.tzinfo,
+    )
+
+
 def routed_plan(
     event: Event, config: Config, resolved: ResolvedLocation, route: Route, *,
     weather: WeatherBuffer, realtime: RealtimeDelay, clock: Callable[[], datetime],
@@ -234,7 +241,8 @@ def routed_plan(
         )
     buffer_minutes = config.prep.safety_buffer_minutes + weather.minutes + realtime.minutes
     buffer = timedelta(minutes=buffer_minutes)
-    prep = timedelta(minutes=config.prep.prep_minutes)
+    override = resolved.timing.prep_minutes
+    prep = timedelta(minutes=config.prep.prep_minutes if override is None else override)
 
     # Transit schedules may arrive well before event.start. Working backwards
     # from the event would then miss the selected train. Cached timestamps must
@@ -243,7 +251,8 @@ def routed_plan(
         timing.depart_at
         if timing.depart_at is not None and not route.approximate
         else datetime.fromtimestamp(
-            event.start.timestamp() - timing.duration_seconds, tz=event.start.tzinfo,
+            arrival_target(event, resolved).timestamp() - timing.duration_seconds,
+            tz=event.start.tzinfo,
         )
     )
     # Timestamp arithmetic preserves elapsed minutes across DST transitions.
@@ -304,7 +313,7 @@ def plan_event(
     1. Resolve location via resolver.resolve pipeline.
     2. Plan route via routing.plan_route.
     3. Subtract scheduling buffers from the route departure, or use
-       event.start - travel when there is no current route schedule.
+       arrival target - travel when there is no current route schedule.
     4. Compute prep_at  = leave_at - prep_minutes.
 
     Returns a Plan with route and timing, or an error Plan on failure.
@@ -352,23 +361,32 @@ def plan_event(
     # silently producing no plan (and therefore no alarm) for the whole day.
     route_origin = effective_origin(config, store, override=origin_override)
     cache_key = route_cache_key(route_origin)
+    target = arrival_target(event, resolved)
 
     route = plan_route(
         origin=route_origin,
         destination=resolved,
-        arrival_time=event.start,
+        arrival_time=target,
         mode=mode,
         api_key=config.google_maps_api_key,
         gtfs_db_path=config.paths.gtfs_db_path,
     )
+    # Default and legacy durations are reusable across occurrences. Only a
+    # place-adjusted request binds the cached route to a particular instant.
+    requested_arrival = target if resolved.timing.arrival_lead_minutes else None
     if route is not None:
-        store.cache_route(cache_key, resolved.value, mode, route)
+        store.cache_route(cache_key, resolved.value, mode,
+                          route.model_copy(update={"requested_arrival": requested_arrival}))
     else:
         route = store.get_cached_route(cache_key, resolved.value, mode)
-        if route is not None:
+        if route is not None and (
+            route.requested_arrival.timestamp() == requested_arrival.timestamp()
+            if route.requested_arrival is not None and requested_arrival is not None
+            else route.requested_arrival is requested_arrival
+        ):
             route = route.model_copy(update={"approximate": True, "from_cache": True})
         else:
-            route = estimate_route(route_origin, resolved, event.start, mode)
+            route = estimate_route(route_origin, resolved, target, mode)
     if route is None:
         return Plan(event=event, error="no_route")
     if route.from_cache or route.approximate:
@@ -384,4 +402,8 @@ def plan_event(
     # never moves the leave time later.  Fail-open: zero on any error.
     rt = _realtime_delay(route, event.start, config.realtime)
 
-    return routed_plan(event, config, resolved, route, weather=wx, realtime=rt, clock=now_nyc)
+    from commutecompass.backups import capture_backups
+
+    now = now_nyc()
+    plan = routed_plan(event, config, resolved, route, weather=wx, realtime=rt, clock=lambda: now)
+    return capture_backups(plan, config, route_origin, mode, now)
