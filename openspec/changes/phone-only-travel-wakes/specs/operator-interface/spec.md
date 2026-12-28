@@ -20,7 +20,7 @@
 #### Scenario: Manual wake while away
 - **WHEN** an operator runs `alarm wake` during confirmed travel
 - **THEN** the deadline date and time are interpreted in the travel destination zone and the manual wake is persisted as a phone-only destination session with the requested snooze budget
-- **AND** an earlier destination calendar or fallback wake still wins unless `--force`, exactly as at home
+- **AND** the manual wake replaces a same-date fallback, while an earlier civil-morning calendar wake is preserved even with `--force`, exactly as at home
 - **AND** no home publication, audio or lighting input occurs
 - **THEN** on unreadable travel state the command exits 75 without saving intent
 
