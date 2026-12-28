@@ -19,7 +19,7 @@ a1b2c3d4                   # 8-char id prefix (shown in the digest)
 > what's the next thing on?
 ```
 scripts/digest.sh
-# or, for a single event: scripts/plan-event.sh next
+# or, for a single event: scripts/plan-event.sh next --preview
 ```
 
 > shift my 3pm show prep earlier by 30 min
@@ -47,7 +47,7 @@ scripts/where.sh
 
 > what would the route be for event abc123?
 ```
-scripts/plan-event.sh abc123
+scripts/plan-event.sh abc123 --preview
 ```
 
 > what if I were leaving from Brooklyn Bridge instead?

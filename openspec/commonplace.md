@@ -1,23 +1,31 @@
 # Commonplace integration: current boundary and proposals
 
-Compared CommuteCompass `d1199e8` with Commonplace `c92029f`. Paths marked **Commonplace** are relative to its `.commonplace/` project. This comparison describes source and contracts, not a deployment check. The proposals below come from consumer design documents, not active CommuteCompass OpenSpec changes.
+The original comparison paired CommuteCompass `d1199e8` with Commonplace `c92029f`. The timing and refresh notes below reflect the producer changes through `3304f6b`, not a new consumer review or a deployment check. Paths marked **Commonplace** are relative to its `.commonplace/` project. The proposals below come from consumer design documents, not active CommuteCompass OpenSpec changes.
 
 ## Who decides what?
 
 CommuteCompass owns occurrence identity, location resolution, journeys, preparation, usable time and alarms. Commonplace owns presentation, writing and invitations. It can supply [place notes](specs/location-resolution/spec.md) as definitions; CommuteCompass reads them without modifying the vault. Neither the vault nor the client needs the planner's private origin configuration.
 
-The [Today service](specs/today-service/spec.md) exposes a permission-restricted Unix socket. Commonplace's private gateway reads the producer; the phone does not need access to planner storage. The Firefox surface reads a local cache. A client refresh does not run a new planning job.
+The [Today service](specs/today-service/spec.md) exposes a permission-restricted Unix socket. In the original Commonplace comparison, the private gateway read the producer and the Firefox surface read a local cache. The phone does not need access to planner storage. Reading the socket does not run a new planning job.
 
 | Producer interface | Consumer consequence |
 | --- | --- |
-| `GET /v1/today` | Use fresh evidence for current availability. The producer [schema](../src/commutecompass/today/today.schema.json) includes flexible blocks; Commonplace validates that extension separately. |
+| `GET /v1/today` | Use fresh evidence for current availability. The producer [schema](../src/commutecompass/today/today.schema.json) includes flexible blocks; the original comparison recorded separate validation in Commonplace. |
 | `GET /v1/plan` | Replace the waking-day plan as a unit. Match the scheduling revision before combining it with Today and check each response's expiry independently. A usable plan after a disconnect does not prove the user is free now. |
 | `GET /v1/events/<id>` | Fetch private cached details separately for an authorized event-note request. Keep details out of synced Today and the phone API. Preserve user-authored note fields. |
-| `POST /v1/blocks` | Commonplace checks fit before requesting creation. Only the [dedicated blocks calendar](specs/calendar-blocks/spec.md) is writable here. There is no socket edit or delete operation. A block is not a new commitment. |
+| `POST /v1/blocks` | Check fit before requesting creation; the producer does not decide whether the activity fits. Only the [dedicated blocks calendar](specs/calendar-blocks/spec.md) is writable here. There is no socket edit or delete operation. A block is not a new commitment. |
 
 For example, if Today advances while a client still has yesterday's plan, the client cannot attach a journey from that plan to a new commitment. Even a matching revision cannot make expired evidence current.
 
-**Local evidence:** [socket request handling](../src/commutecompass/today/http.py), [plan and revision state](../src/commutecompass/today/plan.py), [producer contract](../src/commutecompass/today/README.md), [venue matching](../src/commutecompass/venues.py).
+### Reading timing and expiry
+
+Use the published `prep_at`, not a default countdown. It can include a manual adjustment verified against the occurrence, saved plan and reminders. Outside travel mode, when Home Assistant is enabled, even a label like `Zoom` can name a physical zone. For an automatic remote classification with a nonempty location, a matching zone or an unverifiable zone list leaves timing unknown. An explicit remote answer does not need that check. A partial timeline can show commitments but offers no usable intervals.
+
+If the worker returns no result and the travel context is unchanged, the service publishes nothing. It neither infers cancellations nor advances the revision. The previous Today document expires 180 seconds after its root `observed_at` or at the waking-day boundary, whichever comes first. Its timeline can expire sooner. The unchanged plan can still describe scheduled trips until its own expiry at local 04:00. By contrast, a completed collection that reports lost coverage can replace the plan and advance the revision.
+
+**Local evidence:** [socket request handling](../src/commutecompass/today/http.py), [plan and revision state](../src/commutecompass/today/plan.py), [publication](../src/commutecompass/today/snapshot.py), [timing checks](../src/commutecompass/today/planning.py), [collection](../src/commutecompass/today/service.py), [producer contract](../src/commutecompass/today/README.md), [venue matching](../src/commutecompass/venues.py).
+
+**Producer tests:** [adjusted preparation](../tests/test_plan_reminder_consistency.py), [remote labels and zones](../tests/test_today_remote_policy.py), [failed collection](../tests/test_today_collection_failure.py), [revision and expiry](../tests/test_today_plan.py).
 
 **Commonplace:** `openspec/specs/{commutecompass-integration,service-operations,firefox-today,event-notes,flexible-blocks,places}/spec.md`, `contracts/commutecompass/v1/day-plan.md`, `docs/adr/0011-private-event-details-on-request.md`.
 

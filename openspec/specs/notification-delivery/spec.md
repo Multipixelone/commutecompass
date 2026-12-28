@@ -172,6 +172,10 @@ The system SHALL attempt a morning digest or standalone location update once per
 ### Requirement: Safe message text
 Formatters SHALL sanitize event titles, calendar names, locations, alert text, route details and operation notes before escaping them for Telegram MarkdownV2.
 
+#### Scenario: Provider line in a digest
+- **WHEN** a transit provider supplies a long line name with embedded newlines, bidi controls and MarkdownV2 punctuation
+- **THEN** the formatter sanitizes and bounds the name before normalizing the line identifier and escaping the summary, keeping it on one line
+
 #### Scenario: Unsafe characters
 - **WHEN** such a field contains control characters, bidirectional overrides or line breaks
 - **THEN** control characters and overrides are removed and line breaks become spaces
@@ -245,7 +249,7 @@ Tests:
 - `tests/test_jobs.py`: `test_poll_failed_service_update_retries_durably_without_new_route_delta`, `test_poll_first_affected_event_without_delivery_cannot_hide_second_change`, `test_overlapping_poll_cannot_duplicate_inflight_service_update`, `test_poll_dedups_same_alert_across_multiple_events`, `test_morning_run_telegram_failure_is_not_fatal`, `test_poll_location_replan_sends_update_when_route_shifts`
 - `tests/test_store.py`: `test_alert_intent_attempt_cap_and_exact_expiry`, `test_alert_intent_lease_fences_old_ack_and_suppresses_siblings`, `test_alert_retry_stops_after_event_removal_or_start`
 - `tests/test_poll_presence.py`: `test_released_leave_not_retried_by_second_dispatch`, `test_no_initial_send_grace_cutoff`
-- `tests/test_format.py`: `test_sanitize_text_strips_control_chars_and_bidi`, `test_sanitize_text_truncates_long_input`, `test_sanitize_text_normalises_embedded_newlines`, `test_alert_routes_are_sanitized`, `test_leave_route_details_are_sanitized`, `test_format_helpers_use_no_gnu_strftime_extensions`, `test_format_digest_virtual_event_shows_label_and_prep`, `test_format_digest_appends_operations_footer_when_notes_present`, `test_destination_falls_back_to_resolved_before_stale_raw`, `test_imminent_leave_preserves_sanitized_destination_and_event_time`, `test_format_location_update_includes_old_and_new_leave_times`
+- `tests/test_format.py`: `test_sanitize_text_strips_control_chars_and_bidi`, `test_sanitize_text_truncates_long_input`, `test_sanitize_text_normalises_embedded_newlines`, `test_alert_routes_are_sanitized`, `test_leave_route_details_are_sanitized`, `test_digest_route_line_names_are_sanitized`, `test_format_helpers_use_no_gnu_strftime_extensions`, `test_format_digest_virtual_event_shows_label_and_prep`, `test_format_digest_appends_operations_footer_when_notes_present`, `test_destination_falls_back_to_resolved_before_stale_raw`, `test_imminent_leave_preserves_sanitized_destination_and_event_time`, `test_format_location_update_includes_old_and_new_leave_times`
 - `tests/test_format.py`, `TestFormatDigest`: `test_format_digest_empty`, `test_format_digest_unavailable_calendar`
 - `tests/test_format.py`, `TestSummarizeRouteMode`: `test_route_summary_marks_approximate_routes`
 

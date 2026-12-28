@@ -68,6 +68,11 @@ Each poll SHALL send at most one eligible question, after due reminders and alar
 
 A prompt SHALL include the event's display title, New York start time, calendar name when available, reply code and answer formats. It SHALL NOT include the raw location or conference URL.
 
+#### Scenario: Unresolved venue link
+
+- **WHEN** a future event has a non-meeting URL, no override or saved rule, and live planning returns `location_unresolved`
+- **THEN** the event qualifies for a question without exposing the URL
+
 #### Scenario: Location contains a private URL
 
 - **WHEN** a question is sent for an event whose location contains a URL

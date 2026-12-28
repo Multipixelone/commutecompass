@@ -1,6 +1,6 @@
 # CommuteCompass behavior map
 
-The specs describe the package at `d1199e8`, not the state of a particular deployment. Each requirement has scenarios and each spec ends with source and test references. Start with the workflow that owns the decision you want to change.
+The specs describe the package in this checkout, not the state of a particular deployment. The original `d1199e8` snapshot has been reconciled with the scheduling, transit, notification and Today fixes through `3304f6b` and the subsequent CLI failure-reporting and configuration changes. Each requirement has scenarios and each spec ends with source and test references. Start with the workflow that owns the decision you want to change.
 
 ## From calendar event to reminder
 

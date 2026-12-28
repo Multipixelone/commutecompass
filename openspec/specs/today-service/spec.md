@@ -129,7 +129,16 @@ For an available timeline, the trailing interval SHALL start at the latest commi
 - **THEN** the interval is still published with its true bounds
 
 ### Requirement: Verified commute timing
-The service SHALL take timing from a saved plan only if the occurrence, destination policy and active prep and leave reminders match and no manual adjustment is active. It SHALL read a private copy of the planning database and SHALL NOT write planner state. Timing describes the schedule, not live route health.
+The service SHALL take timing from a saved plan only if the occurrence, destination policy and active prep and leave reminders match. Active adjustments SHALL identify that same calendar, event and start instant, and their combined applied shift SHALL equal the saved offset. It SHALL read a private copy of the planning database and SHALL NOT write planner state. Timing describes the schedule, not live route health.
+
+#### Scenario: Verified manual shift
+- **WHEN** the saved plan and reminder agree on 11:35 after a verified ten-minute shift from 11:45
+- **THEN** Today uses 11:35, not a new default calculation; unverifiable or inconsistent history yields unknown timing
+
+#### Scenario: Remote label with Home Assistant enabled
+- **WHEN** a fresh or saved automatic remote plan has a nonempty location and Home Assistant is enabled
+- **THEN** remote timing requires a verified zone inventory with no matching name and no conflicting physical venue
+- **AND** a saved explicit remote answer needs no zone check, subject to configured override precedence
 
 #### Scenario: Saved plan no longer matches
 - **WHEN** the event moved, its destination or calendar changed, or its reminders were retired or replaced
@@ -337,15 +346,20 @@ The service SHALL collect evidence in a separate process that is stopped after 2
 
 #### Scenario: Collection fails
 - **WHEN** the collector times out or exits with an error
-- **THEN** the service attempts to publish missing coverage and never gives earlier evidence a new timestamp
+- **THEN** the service publishes nothing, infers no cancellations and issues no revision; in the same context the existing documents retain their own expiry times
+- **AND** live availability cannot be inferred from a plan that remains readable until the waking day ends
+
+#### Scenario: Collection completes with missing observations
+- **WHEN** a worker returns a collection reporting lost coverage rather than failing to return a result
+- **THEN** the service can publish that reduced coverage and advance the revision
 
 #### Scenario: Alarm source fails alone
 - **WHEN** Home Assistant cannot be read
-- **THEN** alarm evidence is unknown and calendar evidence is unaffected
+- **THEN** alarm evidence is unknown and calendar facts remain available, but automatic remote timing that requires zone verification is unknown
 
 ## Evidence
 
-Based on reading the source and tests; no tests were run for this baseline. Tests that use the real Unix listener are skipped outside Linux.
+The timing and collection regressions use synthetic evidence. Tests that use the real Unix listener are skipped outside Linux.
 
 ### Sources
 
@@ -370,6 +384,8 @@ Based on reading the source and tests; no tests were run for this baseline. Test
 - `tests/test_today_details.py`: `test_details_are_served_only_by_id_and_only_for_the_current_context`, `test_unknown_id_is_404_only_after_a_full_read`, `test_details_expire_with_their_own_calendar`, `test_guests_are_other_people_only`, `test_unread_calendar_withholds_all_details_but_not_the_schedule`, `test_a_secret_across_a_length_limit_leaves_nothing_behind`, `test_planning_receives_the_original_location`, `test_oversized_details_are_dropped_before_the_timeline`
 - `tests/test_today_invitation.py`: `test_generated_invitations_are_removed_from_surrounding_text`, `test_disguised_links_and_labels_are_recognized`, `test_ordinary_text_and_layout_survive`
 - `tests/test_today_travel.py`: `test_traveling_collects_calendar_only_portland_day_with_event_bounds`, `test_pending_rearm_skips_alarm_reads_until_the_wake_is_republished`, `test_service_never_publishes_evidence_from_a_previous_travel_generation`, `test_published_home_snapshot_is_unreadable_as_soon_as_travel_state_changes`
+
+- `tests/test_today_remote_policy.py`: `test_remote_timing_with_ha_zones`; `tests/test_today_collection_failure.py`: `test_failed_collection_preserves_plan_without_renewing_live_evidence`; `tests/test_plan_reminder_consistency.py`: `test_today_observes_adjusted_remote_reminder`.
 
 ### Known limits
 

@@ -20,6 +20,11 @@ Planning SHALL choose an event's destination in this order: the first matching c
 - **WHEN** no override matches and the applicable rule says the event is remote
 - **THEN** the plan has a preparation time but no route or leave time
 
+#### Scenario: Non-meeting URL
+
+- **WHEN** a calendar location is a URL that is not a recognized join link and there is no override or saved answer
+- **THEN** the location follows ordinary physical resolution rather than automatically getting a prep-only plan
+
 #### Scenario: Calendar label is also a known place
 
 - **WHEN** the calendar marks an event remote but its location matches a venue, place note or Home Assistant zone
@@ -28,6 +33,11 @@ Planning SHALL choose an event's destination in this order: the first matching c
 ### Requirement: Sources have a fixed order
 
 The resolver SHALL use the first match in this order: Home Assistant zone, place note, geocode cache, configured venue, direct geocoding of address-like text, then the LLM. An exact configured venue SHALL prevent a fuzzy place-note match from being used.
+
+#### Scenario: Invalid zone geometry
+
+- **WHEN** a zone has unusable coordinates but another has a valid match
+- **THEN** the planner can use the valid zone; skipping malformed zones does not establish the complete inventory needed for [Today remote timing](../today-service/spec.md)
 
 #### Scenario: Zone matches
 

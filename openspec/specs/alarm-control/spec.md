@@ -17,6 +17,11 @@ Define manual alarm commands and the desktop daemon's ringing, snoozing, dismiss
 - **WHEN** the requested local time does not exist
 - **THEN** the command returns a usage error
 
+#### Scenario: Time falls in a repeated hour
+- **WHEN** the requested time occurs twice on the New York civil date
+- **THEN** the earliest still-future instant is used, including the second occurrence if the first has passed
+- **AND** an explicit date with no remaining occurrence is rejected rather than rolled forward
+
 #### Scenario: Counted first ring is already past
 - **WHEN** a counted request has a future final but an elapsed first ring
 - **THEN** it is rejected unless `--allow-late` is supplied, even with `--force`
@@ -55,6 +60,19 @@ The daemon SHALL retire manual intent on desktop dismissal, matching skip, sched
 #### Scenario: Master switch is turned off
 - **WHEN** a live HA read reports the master switch off
 - **THEN** current and future manual intent is cleared, including while traveling
+
+### Requirement: Master switch during outages
+The running daemon SHALL update its master-switch setting only on a successful HA read of `on` or `off`. An unavailable or unknown switch SHALL preserve the last known setting across polls and cache reloads. Without a known setting the daemon SHALL start with the switch enabled. This does not enable the alarm feature in configuration: `[alarm].enabled` defaults to false.
+
+#### Scenario: No switch observation yet
+- **WHEN** the daemon has no cached switch setting and HA supplies a valid wake but no usable switch value
+- **THEN** the switch does not prevent an otherwise eligible wake from ringing
+- **AND** `alarm status` reports the live switch as unknown, not as confirmed on
+
+#### Scenario: Restart with a cached disable
+- **WHEN** a live `off` stopped playback and cleared pending alarms, and the daemon restarts while HA is unavailable
+- **THEN** alarms stay disabled until an explicit `on` is observed
+- **AND** the cached disable alone does not clear a replacement manual intent
 
 ### Requirement: Authoritative daemon inputs
 The daemon SHALL treat unavailable, malformed or mismatched schedule data as no new information, not cancellation. It SHALL use the selected contract without falling back from `v1` to legacy wake data. Nap, stop, snooze, skip and master-switch inputs SHALL remain independent of the wake snapshot.
@@ -239,7 +257,11 @@ The daemon SHALL enable the bedroom-lighting relay only when `COMMUTECOMPASS_BED
 - **THEN** request handling, alarm polling and shutdown do not wait for it
 
 ### Requirement: Event selection for plan controls
-Plan, adjust, snooze, mute and undo selectors SHALL resolve against today's stored plans. Ambiguous selectors SHALL fail rather than choose an event. These event controls SHALL remain separate from alarm-daemon snooze and skip.
+Plan, adjust, snooze, mute, unmute and scoped undo selectors SHALL search plans by event start in the current New York planning day [04:00, next 04:00). Ambiguous selectors SHALL fail rather than choose an event. These event controls SHALL remain separate from alarm-daemon snooze and skip. Unscoped `undo` SHALL use adjustment history, not the next event.
+
+#### Scenario: Preparation crosses the day boundary
+- **WHEN** an event starts at 04:15 and has a stored reminder for 03:45
+- **THEN** that reminder alone does not place the event in the preceding day's `today:N` list
 
 #### Scenario: Selector matches multiple events
 - **WHEN** an ID prefix or fuzzy title has no unambiguous match
@@ -258,7 +280,7 @@ Plan, adjust, snooze, mute and undo selectors SHALL resolve against today's stor
 Test names below were inspected, not executed for this baseline. Fakes cover HA, the clock and audio; they do not establish deployment, phone behavior, lighting hardware or audible playback.
 
 - Sources: `src/commutecompass/alarm_daemon.py`, `src/commutecompass/alarm_contract.py`, `src/commutecompass/alarm_state.py`, `src/commutecompass/bedroom_lighting.py`, `src/commutecompass/ha_client.py`, `src/commutecompass/travel.py`, `src/commutecompass/selector.py`, `src/commutecompass/store.py`, `src/commutecompass/config.py`, `src/commutecompass/cli.py`
-- Commands and completion: `tests/test_alarm_manual_controls.py` (`test_wake_persists_then_publishes`, `test_cli_controls_only_clear_after_ha_success`, `test_status_reports_pending_without_claiming_selection`, `test_daemon_consumes_manual_before_deadline_without_resurrection`, `test_stale_completion_compares_original_wake`, `test_unknown_and_replacement_preserve_manual`); `tests/test_alarm_state.py` (`test_dst_gap_is_rejected`); `tests/test_cli.py` (`TestAlarmCLI.test_nap_until`, `TestAlarmCLI.test_ha_failure_is_transient`)
+- Commands and completion: `tests/test_alarm_manual_controls.py` (`test_wake_persists_then_publishes`, `test_cli_controls_only_clear_after_ha_success`, `test_status_reports_pending_without_claiming_selection`, `test_daemon_consumes_manual_before_deadline_without_resurrection`, `test_stale_completion_compares_original_wake`, `test_unknown_and_replacement_preserve_manual`); `tests/test_alarm_state.py` (`test_dst_gap_is_rejected`, `test_dst_fold_selects_earliest_future_absolute_occurrence`, `test_calendar_deadline_across_0400_consumes_only_observed_manual`); `tests/test_cli.py` (`TestAlarmCLI.test_nap_until`, `TestAlarmCLI.test_ha_failure_is_transient`)
 - Counted manual wakes: `tests/test_manual_snooze_count.py` (`test_late_first_ring_requires_allow_late_even_with_force`, `test_status_matching_sensor_without_verified_policy_does_not_claim_manual_selected`, `test_exhausted_budget_cannot_silence_pre_final_ring`, `test_only_accepted_new_actions_count_not_stale_duplicate_or_auto_timeout`, `test_zero_goes_straight_to_exact_final_ignoring_prep_and_deadline_lead`, `test_restart_keeps_pending_and_consumed_budget_and_does_not_accept_republished_policy`)
 - Inputs and status: `tests/test_alarm_status.py` (`test_untrusted_v1_preserves_cached_and_active_lock`, `test_missing_snapshot_and_valid_none_are_distinct`, `test_failed_status_never_gates_window_controls`, `test_audio_failure_is_not_terminal_or_running`); `tests/test_alarm_daemon.py` (`test_explicit_zero_schedule_cancels_despite_stale_sensor`)
 - Window lifecycle and recovery: `tests/test_alarm_window.py` (`test_window_timeline_unlimited_six_and_half_minute_snoozes_then_final`, `test_window_ring_timeout_repeats_six_and_half_minute_snoozes_then_final`, `test_ringing_through_deadline_becomes_final_without_restarting`, `test_final_ignores_snooze_stop_and_never_times_out`, `test_replan_never_cancels_window_and_only_pulls_deadline_earlier`, `test_restart_missed_final_recovers_through_inclusive_bound`, `test_restart_past_recovery_bound_skips_cached_window`, `test_window_completion_survives_offline_restart_and_failed_publish`)
@@ -267,4 +289,6 @@ Test names below were inspected, not executed for this baseline. Fakes cover HA,
 - Briefing: `tests/test_wake_briefing.py` (`test_final_desktop_dismissal_dispatches_after_restore_once_even_on_ha_retry`, `test_dismissal_completes_without_briefing_when_audio_cleanup_fails`, `test_ha_buttons_do_not_dispatch_briefing_during_wake_window`, `test_desktop_dismissal_of_nap_does_not_dispatch_briefing`, `test_hook_timeout_does_not_block_wake_completion_or_retry_speech`)
 - Lighting: `tests/test_bedroom_lighting.py` (`test_gate_reuses_alarm_poll_and_credentials`, `test_atomic_snapshot_and_round_trip`, `test_bad_or_stale_samples_never_refresh_snapshot`, `test_only_current_fresh_ack_can_publish`, `test_failed_ack_retries_until_success_without_replaying`, `test_blocked_ack_does_not_delay_writer_or_shutdown`)
 - Selectors: `tests/test_selector.py` (`test_next_picks_earliest_upcoming`, `test_hex_prefix_ambiguous`, `test_fuzzy_title_ambiguous`, `test_no_match_returns_input_as_raw_id`)
-- Contract documentation: `docs/alarm-design.md`, `docs/alarm-ha-contract.md`, `README.md`. With no cached or live master-switch value, the source starts enabled, which conflicts with the fail-closed statement in `docs/alarm-design.md`; this baseline does not set a requirement for that unresolved case.
+- Day membership and undo scope: `tests/test_store.py` (`test_today_plans_rolls_at_0400_not_0200`, `test_last_adjust_filters_by_event_id`); `src/commutecompass/cli.py` (`_undo`); `tests/test_plan_reminder_consistency.py` (`test_v3_adjustments_keep_keys_without_blocking_undo`).
+- Master switch: `DaemonState`, `AlarmCache._decode`, `inputs_from_states` and `_step` in `src/commutecompass/alarm_daemon.py`; `tests/test_alarm_daemon.py` (`test_rings_at_alarm_time` supplies no switch value, `test_disabled_stops_ringing_and_clears_pending`, `test_skip_or_disable_then_outage_never_rings`); `tests/test_alarm_manual_controls.py` (`test_master_off_retires_unbound_future_manual`, `test_latched_off_during_ha_outage_does_not_clear_replacement`). The CLI's unknown label comes from `alarm_status`, not the daemon cache.
+- Contract documentation: `docs/alarm-design.md`, `docs/alarm-ha-contract.md`, `README.md`.

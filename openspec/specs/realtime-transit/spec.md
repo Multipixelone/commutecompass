@@ -208,6 +208,10 @@ Subway, LIRR and bus alert feeds SHALL be fetched independently, using the canon
 - **WHEN** a feed response is empty, XML or JSON
 - **THEN** that feed fails with a diagnostic and the other feeds are still processed
 
+#### Scenario: Protobuf severity
+- **WHEN** an alert specifies `WARNING` or `SEVERE`
+- **THEN** the parser preserves that level; `INFO`, missing and unknown levels are informational
+
 #### Scenario: Alert period is invalid
 - **WHEN** an alert contains an empty, unrepresentable or reversed active period
 - **THEN** that period is discarded, and the alert is discarded if no valid period remains
@@ -276,7 +280,7 @@ This baseline comes from static inspection. No tests, refreshes or live feeds we
 - NYCT, `tests/test_realtime.py`: `test_nyct_same_trip_late_derives_delay_in_utc`, `test_nyct_unassigned_trip_is_unmatched`, `test_nyct_missing_extension_is_unmatched`, `test_nyct_contradicting_sequence_or_explicit_delay_rejects`, `test_nyct_missing_departure_time_never_uses_arrival`
 - Freshness and fetching, `tests/test_realtime.py`: `test_postfetch_rechecks_predictions_parsed_before_clock_advances`, `test_missing_tu_timestamp_uses_fresh_header`, `test_deleted_and_differential_updates_not_applied`, `test_fetch_partial_success_and_failure_retained`, `test_partial_parse_failure_cannot_leave_eligible_predictions`, `test_fetch_budget_retains_partial_observation_and_skips_later_feeds`, `test_cache_insertion_after_fetch_system_key_and_expiry`
 - Stop lookup, `tests/test_realtime.py`: `test_same_name_stations_are_not_pooled`
-- Alerts, `tests/test_mta.py`: `TestFetchAlerts`, `TestFetchFeedDiagnostics`, `test_invalid_alert_period_is_discarded`, `test_alert_without_periods_keeps_current_open_ended_fallback`, `test_system_line_and_time_must_match_one_leg`, `test_line_no_substring_overmatch`, `TestSelectActionableAlerts`, `TestIsLocationSpecificAlert`
+- Alerts, `tests/test_mta.py`: `TestFetchAlerts`, `test_real_protobuf_url_preserves_neighboring_alerts`, `test_out_of_range_period_preserves_valid_period_and_neighbor`, `test_protobuf_severity_without_llm`, `TestFetchFeedDiagnostics`, `test_invalid_alert_period_is_discarded`, `test_alert_without_periods_keeps_current_open_ended_fallback`, `test_system_line_and_time_must_match_one_leg`, `test_line_no_substring_overmatch`, `TestSelectActionableAlerts`, `TestIsLocationSpecificAlert`
 - End to end with mocked services: `tests/test_poll_bridge.py` (`test_directions_morning_through_nyct_poll`)
 
 **Known limits and mismatches**
@@ -286,4 +290,4 @@ This baseline comes from static inspection. No tests, refreshes or live feeds we
 - `docs/realtime-identity-bridge.md` is still marked "proposal, not implemented", while `docs/realtime-followups.md` and the code show stage 1 is implemented.
 - `realtime.match_window_minutes` is defined in `src/commutecompass/config.py` but not used for matching.
 - `alerts_affecting_route` accepts `at_time` but compares alert periods with leg times. `at_time` is used only when asking the language model.
-- No tests were found for `scripts/build_stops.py`, or for selecting an unclear alert without a language model decision.
+- No tests were found for `scripts/build_stops.py`.

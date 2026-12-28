@@ -51,11 +51,15 @@ The planner SHALL choose the travel mode in this order: the caller's override, t
 - **THEN** the mode rule applies, ignoring letter case
 
 ### Requirement: Live route selection
-Live routing SHALL request alternatives arriving by the event start and select the usable alternative with the lowest score of walking seconds plus 0.5 per transfer plus 0.1 times total duration in seconds. Malformed alternatives SHALL be skipped.
+Live routing SHALL request alternatives arriving by the event start and select the usable alternative with the lowest score of walking seconds plus 180 seconds per transfer plus 0.1 times total duration in seconds. Malformed alternatives SHALL be skipped.
+
+#### Scenario: Equal duration alternatives
+- **WHEN** one extra transfer saves 179 seconds of walking at equal total duration
+- **THEN** the direct trip wins; if the saving is 181 seconds the transfer wins
 
 #### Scenario: One alternative is malformed
-- **WHEN** a response contains both a malformed and a usable alternative
-- **THEN** the usable alternative is selected
+- **WHEN** a nested boarding step cannot be parsed in one alternative but another is usable
+- **THEN** the broken trip is rejected rather than scored as walking only, and the usable trip retains its original provider index
 
 #### Scenario: Walk between two trains
 - **WHEN** a walking step separates two transit steps
@@ -199,7 +203,7 @@ This baseline comes from static inspection. No tests were run for it.
 - Origin and mode, `tests/test_planner.py`: `test_effective_origin_returns_explicit_override`, `test_effective_origin_rejects_low_accuracy_fix`, `test_effective_origin_uses_live_coords_when_away`, `test_plan_event_cli_override_beats_mode_override_config`, `test_plan_event_mode_override_matches_post_location_override`
 - Timing and errors, `tests/test_planner.py`: `test_plan_respects_selected_transit_departure`, `test_duration_based_planning_without_current_schedule`, `test_scheduled_buffers_use_elapsed_minutes_across_dst`, `test_plan_event_too_imminent_when_leave_in_past`, `test_plan_event_location_unresolved`, `test_plan_event_no_route`
 - Fallback and buffers, `tests/test_planner.py`: `test_plan_event_caches_live_route`, `test_plan_event_reuses_cached_route_when_live_routing_down`, `test_plan_event_falls_back_to_distance_estimate`, `test_plan_event_strips_gtfs_identity_from_fallback_routes`, `test_plan_event_applies_weather_buffer`, `test_plan_event_applies_realtime_buffer`
-- Routing, `tests/test_routing.py`: `test_transfer_count_includes_walking_transfer`, `test_selected_route_timing`, `test_invalid_overall_endpoint_retains_declared_duration`, `test_reversed_provider_endpoints_are_duration_only`, `test_ambiguous_legacy_route_has_no_schedule`, `test_parse_route_skips_malformed_shapes`, `test_estimate_route_none_without_destination_coords`
+- Routing, `tests/test_routing.py`: `test_transfer_worth_three_minutes_walking`, `test_malformed_nested_step_preserves_alternative`, `test_transfer_count_includes_walking_transfer`, `test_selected_route_timing`, `test_invalid_overall_endpoint_retains_declared_duration`, `test_reversed_provider_endpoints_are_duration_only`, `test_ambiguous_legacy_route_has_no_schedule`, `test_parse_route_skips_malformed_shapes`, `test_estimate_route_none_without_destination_coords`
 - Route cache, `tests/test_store.py`: `test_cache_route_round_trip`, `test_cache_route_keeps_latest`, `test_get_cached_route_respects_max_age`
 - Weather, `tests/test_weather.py`: `test_snow_takes_priority_and_uses_snow_buffer`, `test_rain_by_probability`, `test_fetch_error_swallowed`, `test_malformed_forecast_numeric_values_fail_clear`, `test_fall_back_forecast_distinguishes_repeated_hour`
 - Time, `tests/test_timeutil.py`: `TestLogicalDayBoundsNyc`, `TestIsWithinQuietHours`

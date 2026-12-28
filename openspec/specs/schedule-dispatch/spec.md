@@ -7,7 +7,12 @@ Define how the morning, refresh and poll jobs turn calendar events into stored c
 ## Requirements
 
 ### Requirement: Planning day and time comparison
-The system SHALL use the half-open planning day from 04:00 to the next 04:00 in `America/New_York`, and SHALL compare deadlines as absolute instants rather than as wall-clock or ISO text.
+The system SHALL use the half-open planning day from 04:00 to the next local 04:00 in `America/New_York`, not a fixed 24 hours. It SHALL compare reminder deadlines and occurrence starts as absolute instants rather than as wall-clock or ISO text. Morning and refresh SHALL use their run-start time for reconciliation. Poll SHALL fix the planning window for alert and location replans before network requests but use a live clock for due and expiry checks.
+
+#### Scenario: Fetch spans a deadline
+- **WHEN** a reminder becomes due during a realtime fetch and is still actionable at dispatch
+- **THEN** poll can claim it in the same invocation even if its event belongs to another planning day
+- **AND** time spent fetching or sending counts toward the retry grace period
 
 #### Scenario: Event before 04:00
 - **WHEN** an event starts between 00:00 and 03:59 New York time
@@ -19,15 +24,19 @@ The system SHALL use the half-open planning day from 04:00 to the next 04:00 in 
 - **AND** a later instant is not treated as past because its wall-clock time is earlier
 
 ### Requirement: Calendar coverage and lookahead
-The morning job SHALL query the current planning day and then the following planning day, and SHALL store a following-day event only when its preparation or departure falls before the next 04:00 boundary.
+The morning job SHALL query the current planning day and then the following planning day. It SHALL apply any matching manual prep shift before deciding whether a following-day appointment needs prep or departure before the next 04:00. It SHALL add a following-day plan only for such an overlap and reconcile a previously stored overlap that moves out of the window.
 
 #### Scenario: Preparation crosses the boundary
 - **WHEN** an event starts after the next 04:00 but its prep time is before it
 - **THEN** the current run stores its plan and schedules its reminders
 
 #### Scenario: Ordinary following-day event
-- **WHEN** a following-day event has no prep or leave time before the boundary
+- **WHEN** a new following-day event has no prep or leave time before the boundary
 - **THEN** the run neither stores it nor lists it in the digest
+
+#### Scenario: Day changes after lookahead prep
+- **WHEN** the next morning run sees the same start after a prep reminder for that event was consumed before 04:00
+- **THEN** it does not recreate that reminder even if the calculated prep time has changed
 
 #### Scenario: Event already under way
 - **WHEN** an unchanged event that started before the current planning day still overlaps it
@@ -94,6 +103,63 @@ The store SHALL commit a plan and its reminders in one write transaction, and SH
 - **WHEN** an error occurs before the transaction commits
 - **THEN** both the previous plan and its previous reminders remain
 
+### Requirement: Explicit single-event replanning
+A successful non-preview `plan` SHALL reconcile the selected plan and its reminders together against the pre-routing snapshot. For the same upcoming occurrence it SHALL reconcile leave first, then keep prep only if still actionable. An unsuccessful plan or stale comparison SHALL NOT replace the saved schedule.
+
+#### Scenario: Pending prep was snoozed or skipped
+- **WHEN** the same occurrence is replanned with a new prep deadline while leave is still future
+- **THEN** a pending prep moves by the deadline difference, retaining its snooze offset, ID and retry count subject to due-time limits
+- **AND** a consumed prep, including a skip, is not reissued
+
+#### Scenario: Explicit replan makes leave urgent
+- **WHEN** an upcoming event's new leave reminder becomes due now or its current leave was already consumed
+- **THEN** prep is retired, not scheduled alongside an immediate departure
+- **AND** the plan keeps its calculated time even when a newly overdue reminder is set to fire now
+
+#### Scenario: Trip becomes virtual
+- **WHEN** a successful explicit replan of the same upcoming event has prep but no leave time
+- **THEN** the old leave reminder is retired and prep is reconciled independently
+
+### Requirement: Transactional prep adjustments and undo
+`adjust` and `undo` SHALL compare the expected plan and commit the adjustment history, cumulative prep shift and prep reminder in one SQLite write transaction. Neither SHALL change the leave deadline or leave reminder. Both SHALL use elapsed UTC time and clamp the resulting prep time to no earlier than the supplied current instant.
+
+#### Scenario: Only part of the requested shift fits
+- **WHEN** the operator requests 30 minutes earlier with only ten minutes until prep
+- **THEN** prep becomes due now and the history records an applied shift of ten minutes, not thirty
+- **AND** undo reverses those ten minutes on the current schedule, subject to the same clamp
+
+#### Scenario: Reminder state differs from the plan
+- **WHEN** a shift commits while prep is still actionable
+- **THEN** an unattempted pending prep takes the adjusted deadline and new message in place, while a released retry gets the new message without resetting its fire time or attempts
+- **AND** a missing current row can be created, but a current claimed, skipped or otherwise consumed row is not reissued
+
+#### Scenario: Departure already due
+- **WHEN** the event has started, its planned leave time has arrived, or a current leave reminder is due or consumed
+- **THEN** the shift retires prep rather than scheduling another notification
+
+#### Scenario: Conflict or failed write
+- **WHEN** the expected plan is stale, an undo no longer targets the latest eligible adjustment in scope, or formatting the new reminder fails
+- **THEN** the operation commits no change to the plan, pings or adjustment log
+- **AND** a new idempotency key from the failed transaction remains available for retry
+
+### Requirement: Occurrence-bound adjustment history
+Schema version 4 SHALL record `calendar_id`, `event_start` and the actual signed shift in microseconds (`applied_us`) in `adjust_log`. The plan's `manual_prep_us` SHALL represent the cumulative applied shift, positive for earlier prep. Recalculation SHALL carry it forward once only for the same event ID, calendar ID and UTC start instant. Undo SHALL reverse the most recently inserted eligible shift globally or for the selected event, not restore a stale timestamp.
+
+#### Scenario: Repeated refresh after adjustment
+- **WHEN** an event adjusted ten minutes earlier is refreshed twice without changing occurrence
+- **THEN** each result is ten minutes earlier than the newly computed prep, not twenty minutes earlier
+- **AND** undo removes that shift from the latest timing without reverting the route
+
+#### Scenario: Event is removed or replaced
+- **WHEN** the stored plan is deleted or replaced by a different occurrence, including a different start instant in the repeated hour
+- **THEN** previous adjustments cease to be undoable and the replacement does not inherit their shift
+- **AND** the old keys remain reserved so a delayed retry cannot apply them again
+
+#### Scenario: Upgrade from schema version 3
+- **WHEN** initialization finds old adjustment rows without calendar, start or applied-shift evidence
+- **THEN** those rows are marked undone without deleting their keys or guessing the applied shift
+- **AND** new adjustments remain undoable without exposing the legacy rows as undo targets
+
 ### Requirement: Reminder generations and history
 The store SHALL allow at most one unfired reminder per event and kind, and SHALL retain superseded and cancelled rows as retired history.
 
@@ -107,7 +173,16 @@ The store SHALL allow at most one unfired reminder per event and kind, and SHALL
 - **AND** only the latest of any duplicate unfired reminders remains pending
 
 ### Requirement: Job exclusion and leases
-The command-line jobs SHALL hold a per-job exclusive lock and a shared planning lease. Morning and refresh SHALL use the same job lock.
+`morning`, `refresh` and `poll` SHALL wait for a shared planning lease before attempting a non-blocking exclusive job lock. Morning and refresh SHALL use the same job lock. Live `plan`, `adjust`, `undo`, `snooze`, `mute` and `unmute` SHALL request a non-blocking shared planning lease. Shared leases permit overlap; they do not serialize schedule writes.
+
+#### Scenario: Interactive edit during an exclusive planning change
+- **WHEN** an exclusive planning lease prevents `adjust` or `undo` from acquiring a shared lease
+- **THEN** the command exits 75 without changing the schedule or history
+
+#### Scenario: Poll retries a pending location decision
+- **WHEN** normal poll processing finishes with clarification recovery pending
+- **THEN** the CLI releases its job lock and shared lease before attempting recovery under the clarification lock and a new shared lease
+- **AND** other shared planning jobs can run while recovery fetches calendar data
 
 #### Scenario: Same job already running
 - **WHEN** a second process starts a job whose lock is held
@@ -203,7 +278,7 @@ When realtime data is enabled, poll SHALL refresh eligible plans before dispatch
 - **THEN** the plan and its reminders are unchanged
 
 ### Requirement: Alert-driven replanning
-Poll SHALL replan an upcoming event for each unseen alert that affects its route, and SHALL store the result when departure moves by at least five minutes or the set of transit systems and lines changes.
+Poll SHALL claim an unseen affecting alert for an upcoming routed event with a leave time before replanning it. Processing claims SHALL be per alert and event, last 60 seconds unless released sooner, and admit at most five attempts before 15 elapsed minutes from the first claim. Poll SHALL store a significant replan when the buffered `leave_at` moves by at least five minutes or the set of transit systems and lines changes.
 
 #### Scenario: Significant change
 - **WHEN** a replan is significantly different and the stored plan is unchanged since it was read
@@ -216,7 +291,16 @@ Poll SHALL replan an upcoming event for each unseen alert that affects its route
 #### Scenario: Replan fails or becomes stale
 - **WHEN** planning fails, returns an error other than `too_imminent`, or loses to a concurrent change
 - **THEN** the alert is not recorded as processed for that event
-- **AND** later polls may try again, up to five attempts within 15 minutes of the first
+- **AND** later polls may try again within the processing limits
+
+#### Scenario: Service update is awaiting acknowledgement
+- **WHEN** an update for the same alert and planning day is already leased to a sender or recorded as delivered
+- **THEN** another event's update for that alert and day cannot be claimed
+- **AND** after a 60-second lease is replaced, the previous token cannot acknowledge the new claim
+
+#### Scenario: Delivery retry expires
+- **WHEN** the event is removed or starts, 15 minutes have elapsed since the intent was created, or that intent has reached five attempts
+- **THEN** no new delivery claim is granted for that intent
 
 ### Requirement: Location-driven replanning
 When Home Assistant is enabled, poll SHALL replan upcoming departures inside the configured window outside quiet hours, unless the user is reliably at the destination, and SHALL accept only results that have a route and either move departure by at least five minutes or replace a plan that had no route.
@@ -234,7 +318,7 @@ When Home Assistant is enabled, poll SHALL replan upcoming departures inside the
 - **THEN** poll runs normal reminder dispatch instead of sending a separate location update
 
 ### Requirement: Replan reminder safety
-An accepted poll replan SHALL preserve consumed reminders, reminder IDs, attempt counts, user-set offsets and the existing prep interval.
+An accepted poll replan SHALL preserve consumed reminders, pending reminder IDs, attempt counts and reminder offsets subject to due-time limits. For the same occurrence with a nonzero manual prep shift, poll SHALL apply the shift to the recalculated prep once. Without a recorded nonzero shift, poll SHALL preserve the previous elapsed leave-to-prep interval when both old times and the new leave time are available.
 
 #### Scenario: Reminder already due
 - **WHEN** a replan moves departure later while a reminder is already due
@@ -267,7 +351,10 @@ Source:
 
 - `src/commutecompass/jobs/morning.py`
 - `src/commutecompass/jobs/poll.py`
-- `src/commutecompass/store.py`
+- `src/commutecompass/store.py` (`init_schema`, `reconcile_morning_plan`, `reconcile_poll_replan`, `shift_prep`, `_shift_prep_ping`, `claim_ping_entry`, `claim_alert_processing`, `claim_alert_notification`)
+- `src/commutecompass/models.py` (`Plan.same_occurrence`, `Plan.inherit_manual_prep`)
+- `src/commutecompass/jobs/tomorrow.py` (`plan_window`)
+- `src/commutecompass/clarify_cli.py` (`recover`, `recover_locked`)
 - `src/commutecompass/joblock.py`
 - `src/commutecompass/timeutil.py`
 - `src/commutecompass/cli.py`
@@ -280,8 +367,11 @@ Tests:
 - `tests/test_scheduling_coverage.py`: `test_morning_preserves_id_only_plan_and_reminder_on_cross_calendar_collision`, `test_morning_incomplete_page_cannot_retire_a_reminder`, `test_morning_schedules_new_primary_appointment_when_lookahead_fails`
 - `tests/test_store.py`: `test_init_schema_migrates_only_unfired_duplicates`, `test_migration_and_repeat_init_preserve_send_history_not_infer_delivery`, `test_morning_compare_and_swap_cannot_overwrite_or_remove_concurrent_poll_change`, `test_morning_reconciliation_failure_rolls_back_plan_and_reminders`, `test_unchanged_morning_preserves_due_retry_and_consumed_leave`, `test_release_cannot_revive_superseded_generation`, `test_retired_leave_does_not_suppress_new_journey_prep`, `test_claim_ping_concurrent_threads_only_one_wins`, `test_day_views_compare_instants_include_both_folds_and_break_ties`
 - `tests/test_poll_presence.py`: `test_radius_accuracy_and_age_boundaries`, `test_unreliable_fix_fails_open`, `test_same_venue_shifts_defer_without_mutating_then_depart_once`, `test_event_start_consumes_stale_alarms_without_sending`, `test_muted_present_rows_still_consumed`, `test_replan_rechecks_live_presence_after_blocking`, `test_due_actions_coalesce_independent_of_order`, `test_consumed_leave_suppresses_imminent_location_update`
+- `tests/test_plan_reminder_consistency.py`: `test_plan_replaces_both_pending_deadlines`, `test_plan_preserves_prep_choice`, `test_failed_plan_keeps_last_good_schedule`, `test_shift_formatter_failure_rolls_back_adjustment`, `test_adjust_recreates_prep_after_morning_retires_overdue_deadline`, `test_adjust_clamps_pending_prep_to_now`, `test_undo_clamps_pending_prep_to_now`, `test_refresh_preserves_one_prep_offset_until_reset`, `test_plan_window_inherits_adjustment_only_for_same_start`, `test_v3_adjustments_keep_keys_without_blocking_undo`
+- Time and leases: `tests/test_timeutil.py` (`test_dst_bounds_are_local_0400_instants`); `tests/test_jobs.py` (`test_poll_live_freshness_and_postfetch_urgent_clamp`, `test_poll_ping_becoming_due_during_fetch_is_claimed_once`, `test_poll_retry_grace_uses_elapsed_network_time`, `test_overlapping_poll_cannot_duplicate_inflight_service_update`); `tests/test_store.py` (`test_schema_version_stamped`, `test_cas_rejects_same_wall_time_other_fold`, `test_alert_intent_lease_fences_old_ack_and_suppresses_siblings`, `test_alert_retry_stops_after_event_removal_or_start`)
 - `tests/test_joblock.py`: `test_lock_held_raises_on_concurrent_acquire`, `test_lock_context_manager_releases_on_exception`
+- `tests/test_clarify_cli.py`: `test_answer_does_not_write_while_planning_is_active`, `test_recovery_calendar_fetch_allows_morning_and_poll_without_admitting_conflicting_answer`
 - `tests/test_cli.py`: `test_refresh_replans_like_morning_without_digest_heartbeat_or_alerts`, `test_poll_database_failure_exits_transient_without_heartbeat`
 - `tests/test_clarification_delivery.py`: `test_poll_defers_in_quiet_hours_and_delivers_observed_question_once`
 
-Based on source only, with no direct test identified: waiting for an exclusive planning lease, the exit code for a held morning or poll job lock, process loss after a reminder claim, and the limits on failed alert replans.
+Based on source only, with no direct test identified: waiting for an exclusive planning lease versus failing fast on interactive edits, the exit code for a held morning or poll job lock, stale undo rejection, adjustment of a released retry, process loss after a reminder claim, and the limits on failed alert replans. A service-update lease is not an exactly-once delivery guarantee: acceptance before a lost acknowledgement can lead to another send after expiry.

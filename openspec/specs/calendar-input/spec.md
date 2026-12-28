@@ -73,11 +73,15 @@ The client SHALL return timed events with start and end in `America/New_York`. I
 
 ### Requirement: Remote events are recognized conservatively
 
-An event SHALL be marked remote only when every separated part of its location is a join URL or a complete remote label, or when it has no location but has conference data.
+An event SHALL be marked remote only when every separated part of its location is a recognized meeting provider’s join URL or a complete remote label, or when it has no location but has conference data. URL recognition SHALL check both the host and join path, not just the scheme or a provider name in the text.
+
+#### Scenario: Venue or map link
+- **WHEN** the location is a venue website, a map link or an unrelated host with a meeting-like path
+- **THEN** the URL alone does not mark the event remote
 
 #### Scenario: Remote label only
 
-- **WHEN** the location is `Microsoft Teams Meeting` or a meeting URL
+- **WHEN** the location is `Microsoft Teams Meeting`, a Zoom join link or a Google Meet meeting link
 - **THEN** the event is marked remote
 
 #### Scenario: Hybrid event or similar venue name
