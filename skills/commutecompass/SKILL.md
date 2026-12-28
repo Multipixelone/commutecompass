@@ -69,6 +69,15 @@ to stdout; relay that stdout back to the user.
 | "reset all my config tweaks"                                             | `scripts/config-reset.sh --yes`                   |
 | "why didn't I get my morning ping?" / "show me the current state"        | `scripts/status.sh` (text) or `scripts/status.sh --json` |
 
+### Departure advice
+
+Give one departure instruction: the planner's recommended leave time. Keep
+boarding times in directions, but never turn them or diagnostic timestamps
+into a later leave-by time, a countdown, or reassurance that waiting is safe.
+Don't calculate or disclose spare time. If a disruption update offers a route,
+present it as an option, not a change already made. Relay an urgent action only
+when the update explicitly calls for it. Never switch routes automatically.
+
 ### Manual travel mode
 
 Use travel mode only on the owner's explicit request. Ask for a named IANA

@@ -577,7 +577,10 @@ def format_location_update(old_plan: Plan, new_plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def format_service_update(plan: Plan, alert: Alert, new_route: Route) -> str:
+def format_service_update(
+    plan: Plan, alert: Alert, new_route: Route, *, backup: Route | None = None,
+    immediate: bool = False, leave_owned: bool = False,
+) -> str:
     """Format a service change update.
 
     Args:
@@ -601,7 +604,17 @@ def format_service_update(plan: Plan, alert: Alert, new_route: Route) -> str:
     if new_route.legs:
         lines.append(escape_md(_route_summary(new_route)))
 
-    if plan.leave_at:
+    if plan.leave_at and not leave_owned and not (backup and immediate):
         lines.append(f"Leave by {plan.leave_at.strftime('%I:%M %p').lstrip('0')}")
+
+    if backup:
+        service = " → ".join(
+            _sanitize_text(f"{leg.system} {leg.line}") for leg in backup.legs
+            if leg.mode == "TRANSIT"
+        )
+        if immediate and not leave_owned:
+            lines.append(f"*Leave now* via {escape_md(service)}" if service else "*Leave now* on foot")
+        else:
+            lines.append(f"Backup: {escape_md(service) if service else 'Walking'}")
 
     return "\n".join(lines)

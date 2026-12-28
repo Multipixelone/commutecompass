@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -98,7 +99,7 @@ def _json_serializer(obj: object) -> str:
 # ``PRAGMA user_version`` so future migrations can branch on the version the DB
 # was last initialised at, instead of probing every table with PRAGMA
 # table_info.  The existing column adds remain idempotent and run unconditionally.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Alert-specific announcement retries, independent of the route's saved delta.
 ALERT_NOTIFICATION_MAX_ATTEMPTS = 5
@@ -337,6 +338,9 @@ class Store:
                     PRIMARY KEY (alert_id, event_id, day_start)
                 );
             """)
+            alert_cols = {row[1] for row in conn.execute("PRAGMA table_info(alert_notifications)")}
+            if "advisory_plan" not in alert_cols:
+                conn.execute("ALTER TABLE alert_notifications ADD COLUMN advisory_plan TEXT")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS alert_processing (
                     alert_id TEXT NOT NULL,
@@ -775,14 +779,21 @@ class Store:
                     updated.event.start.astimezone(UTC),
                     now.astimezone(UTC) + timedelta(seconds=ALERT_NOTIFICATION_GRACE_SECONDS),
                 )
+                # Keep only ordinary text in the outbox. Bind optional advice
+                # to the complete committed outcome, including its generation.
+                binding = None
+                if updated.backup_generation and updated.backups:
+                    saved = conn.execute("SELECT plan_json FROM plans WHERE event_id = ?",
+                                         (updated.event.id,)).fetchone()
+                    binding = hashlib.sha256(saved[0].encode()).hexdigest()
                 conn.execute(
                     """INSERT INTO alert_notifications
-                       (alert_id, event_id, day_start, message, expires_at)
-                       SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                       (alert_id, event_id, day_start, message, expires_at, advisory_plan)
+                       SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
                            SELECT 1 FROM alert_notifications WHERE alert_id = ? AND event_id = ?
                        ) ON CONFLICT DO NOTHING""",
                     (alert_id, updated.event.id, day_start.isoformat(), message, expires.isoformat(),
-                     alert_id, updated.event.id),
+                     binding, alert_id, updated.event.id),
                 )
             return PollReplanOutcome(
                 actionable_due=any(row[0] == "leave" or not obsolete_prep for row in due),
@@ -1343,6 +1354,7 @@ class Store:
 
     def claim_alert_notification(
         self, alert_id: str, event_id: str, day_start: str, now: datetime,
+        *, advisory: Callable[[Plan, str, bool], str] | None = None,
     ) -> tuple[str, str] | None:
         """Lease an alert/day announcement, not an exactly-once send guarantee.
 
@@ -1370,11 +1382,20 @@ class Store:
                 """UPDATE alert_notifications SET attempts = attempts + 1, claim_token = ?,
                    claimed_until = ? WHERE alert_id = ? AND event_id = ? AND day_start = ?
                    AND delivered_at IS NULL AND attempts < ?
-                   AND julianday(expires_at) > julianday(?) RETURNING message""",
+                   AND julianday(expires_at) > julianday(?) RETURNING message, advisory_plan""",
                 (token, (instant + timedelta(seconds=ALERT_NOTIFICATION_LEASE_SECONDS)).isoformat(),
                  alert_id, event_id, day_start, ALERT_NOTIFICATION_MAX_ATTEMPTS, instant.isoformat()),
             ).fetchone()
-            return (token, row[0]) if row else None
+            if row is None:
+                return None
+            message, binding = row
+            if (advisory is not None and binding
+                    and binding == hashlib.sha256(plan_row[0].encode()).hexdigest()):
+                # Consult only active leave rows, not the plan's too_imminent flag.
+                # The reminder owns departure instructions once due or consumed.
+                leave_owned = self._obsolete_prep(conn, None, event_id, instant)
+                message = advisory(plan, message, leave_owned)
+            return token, message
 
     def finish_alert_notification(
         self, alert_id: str, event_id: str, day_start: str, token: str, now: datetime,

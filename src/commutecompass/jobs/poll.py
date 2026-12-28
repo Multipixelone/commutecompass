@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Callable
 from datetime import UTC, timedelta
 from pathlib import Path
@@ -52,37 +51,12 @@ def _present_at_destination(
     config: Config, plan: Plan | None, location: CurrentLocation | None, now: datetime,
 ) -> bool:
     """Conservative, ephemeral arrival evidence evaluated at the live poll instant."""
-    ha = config.home_assistant
-    if not ha.enabled or plan is None or location is None:
+    from commutecompass.presence import near_destination
+
+    if not config.home_assistant.enabled or plan is None or location is None:
         return False
     destination = plan.event.location_resolved
-    if destination is None:
-        return False
-    coordinates = (location.lat, location.lon, destination.lat, destination.lon)
-    if any(value is None or not math.isfinite(value) for value in coordinates):
-        return False
-    lat, lon = destination.lat, destination.lon
-    if lat is None or lon is None:
-        return False
-    if not (-90 <= location.lat <= 90 and -90 <= lat <= 90
-            and -180 <= location.lon <= 180 and -180 <= lon <= 180):
-        return False
-    accuracy = location.accuracy_m
-    if accuracy is None or not math.isfinite(accuracy) or accuracy < 0:
-        return False
-    if ha.min_gps_accuracy_meters > 0 and accuracy > ha.min_gps_accuracy_meters:
-        return False
-    if location.captured_at.utcoffset() is None or now.utcoffset() is None:
-        return False
-    age = (now.astimezone(UTC) - location.captured_at.astimezone(UTC)).total_seconds()
-    if not 0 <= age <= min(ha.max_age_minutes, 5) * 60:
-        return False
-    dlat = math.radians(lat - location.lat)
-    dlon = math.radians(lon - location.lon)
-    a = (math.sin(dlat / 2) ** 2 + math.cos(math.radians(location.lat))
-         * math.cos(math.radians(lat)) * math.sin(dlon / 2) ** 2)
-    distance = 2 * 6_371_000 * math.asin(math.sqrt(min(1.0, a)))
-    return distance + accuracy <= 100
+    return destination is not None and near_destination(config, location, now, destination)
 
 
 def run(
@@ -123,7 +97,9 @@ def run(
         now_fn: Time provider (default: real now_nyc).
     """
     # Resolve deps
+    from commutecompass.advisory import service_advisory
     from commutecompass.llm import OpencodeGoClient
+    from commutecompass.mta import AlertBatch
     from commutecompass.mta import alerts_affecting_route as _affecting
     from commutecompass.mta import fetch_alerts as _fetch
     from commutecompass.mta import select_actionable_alerts as _select_actionable
@@ -374,14 +350,32 @@ def run(
     attempted_alerts: set[tuple[str, str, str]] = set()
     attempted_processing: set[tuple[str, str]] = set()
 
-    def dispatch_alert_notifications() -> None:
+    def dispatch_alert_notifications(snapshot: list[Alert]) -> None:
         """Retry committed announcements without requiring a fresh route delta."""
         if quiet_at(_now_fn()):
             return
         for key in _store.pending_alert_notifications(_now_fn()):
             if key in attempted_alerts:
                 continue
-            claimed = _store.claim_alert_notification(*key, _now_fn())
+
+            def advise(
+                current: Plan, ordinary: str, leave_owned: bool, alert_id: str = key[0],
+            ) -> str:
+                if not isinstance(snapshot, AlertBatch) or not snapshot.coverage:
+                    return ordinary
+                try:
+                    from commutecompass.planner import effective_origin
+
+                    origin = effective_origin(config, _store)
+                    return service_advisory(
+                        current, config, origin, _now_fn(), alert_id, snapshot,
+                        _MTA_CACHE_TTL_SECONDS, ordinary, leave_owned=leave_owned,
+                    )
+                except Exception:
+                    logger.warning("Skipping unavailable service advice")
+                    return ordinary
+
+            claimed = _store.claim_alert_notification(*key, _now_fn(), advisory=advise)
             if claimed is None:
                 continue
             attempted_alerts.add(key)
@@ -393,8 +387,6 @@ def run(
                 logger.warning("Service update send raised for %s: %s", key[1], exc)
             finally:
                 _store.finish_alert_notification(*key, token, _now_fn(), delivered=delivered)
-
-    dispatch_alert_notifications()
 
     # ── Phase 3: fetch alerts ─────────────────────────────────────────────────
     global _alerts_cache
@@ -408,7 +400,7 @@ def run(
     if _use_alerts_cache and _alerts_cache is not None:
         cached_at, cached_urls, cached_alerts = _alerts_cache
         cache_age = (now.astimezone(UTC) - cached_at.astimezone(UTC)).total_seconds()
-        if cached_urls == url_key and cache_age < _MTA_CACHE_TTL_SECONDS:
+        if cached_urls == url_key and 0 <= cache_age < _MTA_CACHE_TTL_SECONDS:
             alerts = cached_alerts
             logger.debug(
                 "Reusing cached MTA alerts (%d, age %.0fs)",
@@ -416,15 +408,23 @@ def run(
                 cache_age,
             )
     if alerts is None:
-        alerts = _fetch_alerts(
-            subway_url=url_key[0],
-            lirr_url=url_key[1],
-            bus_url=url_key[2],
-        )
+        try:
+            alerts = _fetch_alerts(
+                subway_url=url_key[0],
+                lirr_url=url_key[1],
+                bus_url=url_key[2],
+            )
+        except Exception:
+            # Feed failure must not swallow an already committed announcement.
+            dispatch_alert_notifications([])
+            raise
         now = _now_fn()
         logger.debug("Fetched %d MTA alerts", len(alerts))
         if _use_alerts_cache:
             _alerts_cache = (now, url_key, alerts)
+
+    # Retry against this poll's evidence, never a process-global failure list.
+    dispatch_alert_notifications(alerts)
 
     # ── Phase 4: process new affecting alerts ─────────────────────────────────
     today_plans = planning_day_plans()
@@ -503,7 +503,7 @@ def run(
                     )
                     logger.debug("Discarding stale alert replan for %s", plan.event.id)
                     break  # Rejected work is not successful processing.
-                dispatch_alert_notifications()
+                dispatch_alert_notifications(alerts)
 
                 if outcome.actionable_due:
                     dispatch_due()
@@ -629,19 +629,36 @@ def _same_journey(old: Plan, new: Plan) -> bool:
         payload = plan.route.raw_provider_payload
         if payload is None or payload.get("status") != "OK":
             return not plan.route.approximate
-        for route in payload.get("routes", []):
-            legs = route.get("legs", [])
-            if transit:
-                candidates = [step.get("transit_details", {})
-                              for leg in legs for step in leg.get("steps", [])
-                              if step.get("travel_mode") == "TRANSIT"]
-            else:
-                candidates = [legs[0] if field == "departure_time" else legs[-1]] if legs else []
-            for candidate in candidates:
-                timestamp = _scheduled_time(candidate.get(field), UTC)
-                if timestamp is not None and timestamp == value.astimezone(UTC):
-                    return True
-        return False
+        routes = payload.get("routes")
+        if not isinstance(routes, list):
+            return False
+        index = plan.route.provider_route_index
+        if index is None:
+            # Legacy payloads have no winner index. Never borrow a schedule
+            # from another alternative when the selection is ambiguous.
+            routes = [route for route in routes if isinstance(route, dict)]
+            if len(routes) != 1:
+                return False
+            index = 0
+        if not 0 <= index < len(routes) or not isinstance(routes[index], dict):
+            return False
+        legs = routes[index].get("legs")
+        if not isinstance(legs, list) or not legs:
+            return False
+        if transit:
+            candidates = [
+                step.get("transit_details")
+                for leg in legs if isinstance(leg, dict) and isinstance(leg.get("steps"), list)
+                for step in leg["steps"] if isinstance(step, dict)
+                and step.get("travel_mode") == "TRANSIT"
+            ]
+        else:
+            candidates = [legs[0] if field == "departure_time" else legs[-1]]
+        return any(
+            isinstance(candidate, dict)
+            and _scheduled_time(candidate.get(field), UTC) == value.astimezone(UTC)
+            for candidate in candidates
+        )
 
     def journey(plan: Plan) -> object:
         assert plan.route is not None
@@ -696,7 +713,12 @@ def _retain_replan_safety(old: Plan, new: Plan) -> Plan:
         updated.realtime_reason = old.realtime_reason
         if updated.leave_buffer_minutes is not None:
             updated.leave_buffer_minutes += old.realtime_buffer_minutes - new.realtime_buffer_minutes
-    if old.manual_prep_us or not updated.same_occurrence(old):
+    from commutecompass.models import PlaceTiming
+
+    old_location, new_location = old.event.location_resolved, updated.event.location_resolved
+    old_policy = old_location.timing if old_location else PlaceTiming()
+    new_policy = new_location.timing if new_location else PlaceTiming()
+    if old_policy != new_policy or old.manual_prep_us or not updated.same_occurrence(old):
         updated.inherit_manual_prep(old)
     elif old.prep_at is not None and old.leave_at is not None and updated.leave_at is not None:
         # Older plans carry only the effective interval, not a separate offset.

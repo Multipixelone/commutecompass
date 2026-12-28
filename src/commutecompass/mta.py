@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NYC_TZ",
+    "AlertBatch",
     "alerts_affecting_route",
     "fetch_alerts",
     "select_actionable_alerts",
@@ -40,6 +43,18 @@ MTA_BUS_ALERTS_URL = "https://gtfsrt.prod.obanyc.com/alerts"
 
 # Number of seconds to add to current time for "no expiry" sentinel
 _FAR_FUTURE_SECONDS = 2**30
+
+
+class AlertBatch(list[Alert]):
+    """List-compatible result with immutable per-fetch feed observation times."""
+
+    def __init__(self, alerts: list[Alert], *, coverage: Mapping[str, datetime]) -> None:
+        super().__init__(alerts)
+        self._coverage = MappingProxyType(dict(coverage))
+
+    @property
+    def coverage(self) -> Mapping[str, datetime]:
+        return self._coverage
 
 
 def fetch_alerts(
@@ -74,13 +89,17 @@ def fetch_alerts(
 
     from commutecompass.retry import retry
 
+    coverage: dict[str, datetime] = {}
     failed_systems: list[str] = []
     try:
         for url, system in feed_urls:
             def _do_fetch(u: str = url, s: str = system) -> list[Alert]:
                 return _fetch_feed(u, s, client)
             try:
-                alerts.extend(retry(_do_fetch, label=f"mta_feed({system})"))
+                batch = retry(_do_fetch, label=f"mta_feed({system})")
+                alerts.extend(batch)
+                if isinstance(batch, AlertBatch):
+                    coverage.update(batch.coverage)
             except Exception as exc:  # noqa: BLE001 - one feed failing must not drop others
                 logger.warning("Failed to fetch %s alerts (%s)", system, type(exc).__name__)
                 failed_systems.append(system)
@@ -92,21 +111,29 @@ def fetch_alerts(
     # Expose which feeds went dark for the morning job's operations footer.
     # Attribute lookup is the cheapest cross-call channel here.
     fetch_alerts.last_failed_systems = failed_systems  # type: ignore[attr-defined]
-    return alerts
+    return AlertBatch(alerts, coverage=coverage)
 
 
 def _fetch_feed(url: str, system: str, client: httpx.Client) -> list[Alert]:
     """Fetch and parse a single GTFS-RT alert feed."""
     feed = fetch_feed_message(url, system, client)
 
+    # A partial feed can still drive ordinary replans, but cannot establish
+    # that another line is clear. Never date a stale feed by receipt time.
+    observed = _parse_timestamp(feed.header.timestamp)
+    complete = feed.IsInitialized() and feed.header.incrementality == 0
     alerts: list[Alert] = []
     for entity in feed.entity:
         if entity.HasField("alert"):
             parsed = _parse_alert(entity.alert, system, entity_id=entity.id)
             if parsed:
                 alerts.append(parsed)
+            if (not parsed or len(parsed.active_periods) < len(entity.alert.active_period)
+                    or any(not selector.route_id for selector in entity.alert.informed_entity)
+                    and parsed.affected_routes):
+                complete = False
 
-    return alerts
+    return AlertBatch(alerts, coverage={system: observed} if complete and observed else {})
 
 
 def _parse_alert(gtfs_alert: GtfsAlert, system: str, *, entity_id: str = "") -> Alert | None:
