@@ -71,6 +71,30 @@ See [`examples/config.toml`](./examples/) and [`examples/env.example`](./example
 
 A token from before flexible blocks keeps working for schedules, reminders and alarms. Sign in again only if you want to create blocks; once is enough. If you decline the second permission, everything except creating blocks works. If you decline the first, the command saves nothing and keeps the current token.
 
+### Calendar priority
+
+Set `priority` on a calendar in your private configuration. The three values are `flexible`, `normal` (the default), and `important`.
+
+```toml
+[[calendars]]
+id = "work@example.invalid"
+name = "Work"
+priority = "important"
+
+[[calendars]]
+id = "auditions@example.invalid"
+name = "Auditions"
+priority = "important"
+```
+
+Both calendars qualify equally for backup planning. Only the exact calendar ID matters, even for saved trips. Renaming a calendar or changing an event title has no effect. Conflicting priorities for the same ID are invalid. A flexible commitment still reserves time and gets reminders and wake planning as usual. It isn't a flexible block.
+
+### Backup routes
+
+For an important transit trip, the planner can keep up to two alternatives from the same live directions response, including a walk if the provider supplies one. This costs no second route search. It skips duplicate boarding patterns and prefers a different first line, then fewer shared lines. The primary route still wins on its usual score.
+
+A confirmed disruption update can offer one option if the trip still matches, the relevant feeds are current and the option is still reachable with its own buffers. Missing evidence means no suggestion. An offer never switches routes, adds a reminder or gives a second departure time. Routine checks are silent.
+
 ### Place notes
 
 Keep destinations as Markdown notes, one per place, in a single folder such as `Places/` in an Obsidian vault. Set `paths.places_dir`, or `services.commutecompass.placesDir` on NixOS. CommuteCompass only reads the folder. The filename is the place's name, and all properties are optional:
@@ -86,7 +110,9 @@ coordinates: "40.7000, -74.0000"
 
 - **Destination.** Routing sends one text to Google: `station` if set, else `address`, else `coordinates`. Add `coordinates` even with the others: they allow a rough estimate when Google is unavailable, and tell reminders you have arrived. A note with none of the three is ignored.
 - **Matching.** Home Assistant zones come first. Then an exact filename or alias match, then a close one; notes go before `known_venues.yaml` at each step. A filename beats another note's alias. A name claimed twice is ignored for both notes.
-- **Other properties.** `zone`, `radius` and `within` are ignored here. Your home origin always comes from the private config.
+- **Arrival.** `entry_minutes` covers getting from the routed endpoint to where you need to be inside. Include the walk from a station if the route ends there, but not a walk already in the directions. `arrival_buffer_minutes` is how early you want to be ready inside. Both default to zero. For a 10:00 event with 5 minutes of entry and 10 minutes early, the route must arrive by 09:45.
+- **Preparation.** `prep_minutes` replaces the usual physical preparation time before manual adjustments. Each timing field accepts a whole number from 0 to 240. Invalid fields are ignored individually. Only the winning note supplies timing, never another note at the same address. Check that each calendar's Today `max_prep_lead_seconds` still covers the longest possible lead, including entry, early arrival, travel, buffers and adjusted preparation.
+- **Other properties.** `entrance`, `indoor_waiting` and `packing_list` are for Commonplace only. `zone`, `radius` and `within` are ignored here. Your home origin always comes from the private config.
 - **Mistakes.** An unusable note is skipped and an unavailable folder means only `known_venues.yaml` is used. Logs give counts, not names or locations.
 
 **When an edit applies.** The next time an event is planned, with no cache to clear. Saved plans do not change by themselves: the morning run updates them, or run `commutecompass-skill refresh` to do it now. Until then Today shows that event's timing as unknown, and its reminders keep the old times. Automatic wake alarms are replanned separately, so one can move first. `poll` replans an event only for a new transit alert, or near departure with Home Assistant enabled, and saves only a significant change. If you remove a note and the place can no longer be found, a refresh keeps the last good plan.

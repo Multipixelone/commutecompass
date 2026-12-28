@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -22,6 +23,7 @@ class CalendarSpec(BaseModel):
     name: str
     enabled: bool = True
     display_title: str | None = None
+    priority: Literal["flexible", "normal", "important"] = "normal"
 
 
 class PrepConfig(BaseModel):
@@ -168,7 +170,22 @@ class Config(BaseModel):
 
 # ─────────── Domain models ───────────
 
+_PlaceMinutes = Annotated[int, Field(strict=True, ge=0, le=240)]
+
+
+@dataclass(frozen=True)
+class PlaceTiming:
+    entry_minutes: _PlaceMinutes = 0
+    arrival_buffer_minutes: _PlaceMinutes = 0
+    prep_minutes: _PlaceMinutes | None = None
+
+    @property
+    def arrival_lead_minutes(self) -> int:
+        return self.entry_minutes + self.arrival_buffer_minutes
+
+
 class ResolvedLocation(BaseModel):
+    timing: PlaceTiming = PlaceTiming()
     kind: Literal["address", "station"]
     value: str
     lat: float | None = None
@@ -277,6 +294,8 @@ class Route(BaseModel):
     # Distinguishes cache reuse from a freshly computed coarse estimate, even
     # when a custom routing backend supplies no raw provider payload.
     from_cache: bool = False
+    # The requested instant, not the train's (possibly earlier) actual arrival.
+    requested_arrival: AwareDatetime | None = None
 
 
 class Plan(BaseModel):
@@ -303,6 +322,10 @@ class Plan(BaseModel):
     # real-time is disabled, unmatched, or service is on time.
     realtime_buffer_minutes: int = 0
     realtime_reason: str | None = None
+    # Advisory only. No alternative has a separate reminder or leave target.
+    backups: list[Route] = Field(default_factory=list, max_length=2, repr=False)
+    backup_generation: str | None = None
+    backup_scope: str | None = None
 
     def same_occurrence(self, other: Plan) -> bool:
         return (

@@ -439,6 +439,22 @@ class Config(BaseModel):
     opencode_go_token: str = ""
     home_assistant_token: str = ""
 
+    @field_validator("calendars")
+    @classmethod
+    def _consistent_priorities(cls, calendars: list[CalendarSpec]) -> list[CalendarSpec]:
+        priorities: dict[str, str] = {}
+        for calendar in calendars:
+            if priorities.setdefault(calendar.id, calendar.priority) != calendar.priority:
+                raise ValueError("conflicting priorities for one calendar")
+        return calendars
+
+    def calendar_priority(self, calendar_id: str) -> Literal["flexible", "normal", "important"]:
+        """Resolve even saved occurrences against the current calendar policy."""
+        for calendar in self.calendars:
+            if calendar.id == calendar_id:
+                return calendar.priority
+        return "normal"
+
 
 def _nested_model(annotation: Any) -> type[BaseModel] | None:
     """Find a model inside a schema annotation (including lists/unions)."""
