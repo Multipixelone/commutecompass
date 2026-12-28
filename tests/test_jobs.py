@@ -1446,6 +1446,7 @@ def test_morning_run_skips_past_pings(
         assert pending == []
 
 
+@pytest.mark.usefixtures("wide_today_window")
 def test_morning_run_idempotent(
     minimal_config: Config,
     tmp_path: Path,
@@ -1595,6 +1596,7 @@ def test_morning_run_cancel_stale_pings(
         assert stale_remaining == []
 
 
+@pytest.mark.usefixtures("wide_today_window")
 def test_morning_run_with_affecting_alerts(
     minimal_config: Config,
     tmp_path: Path,
@@ -1651,6 +1653,7 @@ def test_morning_run_with_affecting_alerts(
         assert "C train delays" in digest_text
 
 
+@pytest.mark.usefixtures("wide_today_window")
 def test_morning_run_telegram_failure_is_not_fatal(
     minimal_config: Config,
     tmp_path: Path,
