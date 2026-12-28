@@ -21,7 +21,8 @@ from test_alarm import _config, _nyc, _plan
 
 from commutecompass import clarify_cli
 from commutecompass.alarm import AlarmTravelSuppressed, publish
-from commutecompass.alarm_state import load_manual
+from commutecompass.alarm_state import load_last_publish, load_manual
+from commutecompass.calendar_client import CalendarClient
 from commutecompass.cli import EXIT_OK, EXIT_TRANSIENT, EXIT_USAGE, cli
 from commutecompass.config import Config
 from commutecompass.models import PingEntry, Plan
@@ -46,6 +47,7 @@ def invoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Res
     # A fresh Config per invocation: state must persist on disk, not in objects.
     monkeypatch.setattr("commutecompass.config.load_config", lambda _path: _config(tmp_path))
     monkeypatch.delenv("COMMUTECOMPASS_INTERACTIVE", raising=False)
+    monkeypatch.setattr(CalendarClient, "fetch_events", Mock(return_value=[]))
     runner = CliRunner()
 
     def run(*args: str) -> Result:
@@ -182,8 +184,6 @@ def test_corrupted_state_fails_closed_everywhere(
 @pytest.mark.parametrize("args,target", [
     (("morning",), "commutecompass.jobs.morning.run"),
     (("poll",), "commutecompass.jobs.poll.run"),
-    (("tomorrow",), "commutecompass.jobs.tomorrow.run_report"),
-    (("alarm", "publish"), "commutecompass.alarm.publish"),
 ])
 def test_scheduled_jobs_are_silently_paused_while_traveling(
     invoke: Callable[..., Result], monkeypatch: pytest.MonkeyPatch,
@@ -210,6 +210,47 @@ def test_scheduled_jobs_are_silently_paused_while_traveling(
     job.assert_not_called()
 
 
+@pytest.mark.parametrize("args", [
+    ("travel", "set", "Asia/Tokyo"), ("tomorrow",), ("alarm", "publish"),
+])
+def test_automatic_travel_publication_refreshes_only_destination(
+    invoke: Callable[..., Result], cfg: Config, ha: Mock, args: tuple[str, ...],
+) -> None:
+    """A silent exit 0 must not mask a skipped refresh or a call into NYC planning."""
+    if args[0] != "travel":
+        set_travel(cfg, "Asia/Tokyo")
+    with patch.object(CalendarClient, "fetch_events", return_value=[]) as fetch, \
+            patch("commutecompass.jobs.tomorrow.plan_window") as home_planner, \
+            patch("commutecompass.clarify_cli.recover") as recover, \
+            patch("commutecompass.notify.build_notifier") as notifier:
+        result = invoke(*args)
+    assert result.exit_code == EXIT_OK, result.output
+    assert fetch.called
+    notifier.return_value.send.assert_not_called()
+    home_planner.assert_not_called()
+    recover.assert_not_called()
+    ha.assert_not_called()
+    assert load_last_publish(cfg) is None
+
+    from commutecompass.travel_wake import load_destination
+
+    assert load_destination(cfg, read_travel(cfg)) is not None
+
+
+@pytest.mark.parametrize("args", [("tomorrow",), ("alarm", "publish")])
+def test_interactive_travel_publication_stays_paused(
+    invoke: Callable[..., Result], cfg: Config, monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+) -> None:
+    set_travel(cfg, "Asia/Tokyo")
+    monkeypatch.setenv("COMMUTECOMPASS_INTERACTIVE", "1")
+    with patch.object(CalendarClient, "fetch_events", return_value=[]) as fetch:
+        result = invoke(*args)
+    assert result.exit_code == EXIT_OK, result.output
+    assert "Paused while traveling (Asia/Tokyo)" in result.output
+    fetch.assert_not_called()
+
+
 @pytest.mark.parametrize("args,target", [
     (("refresh",), "commutecompass.jobs.morning.run"),
     (("tomorrow", "--dry-run"), "commutecompass.jobs.tomorrow.run_report"),
@@ -222,13 +263,15 @@ def test_manual_commands_explain_pause_and_do_not_run(
 ) -> None:
     """Catches manual wake/refresh bypassing travel mode or failing without explanation."""
     Store(cfg.paths.db_path).init_schema()
+    assert invoke("travel", "set", "Asia/Tokyo").exit_code == EXIT_OK
     job = Mock()
     monkeypatch.setattr(target, job)
-    assert invoke("travel", "set", "Asia/Tokyo").exit_code == EXIT_OK
 
-    result = invoke(*args)
+    with patch.object(CalendarClient, "fetch_events", return_value=[]) as fetch:
+        result = invoke(*args)
     assert result.exit_code == EXIT_OK, result.output
     assert "Paused while traveling (Asia/Tokyo)" in result.output
+    fetch.assert_not_called()
     job.assert_not_called()
     # A paused manual wake must not leave intent to fire after returning home.
     assert load_manual(cfg, datetime.now(NYC_TZ), dry_run=True) is None

@@ -1,7 +1,7 @@
 """Travel-mode wake suppression: publisher gate, daemon gate, and rearm contract.
 
 Contract under test (synthetic data only):
-* While traveling, or when travel state is unreadable, no wake is published and
+* While traveling, or when travel state is unreadable, no home wake is published and
   the daemon rings neither new HA wakes nor cached wakes, even with HA offline.
 * Naps keep working while away, and a stale cached prep threshold must not cap
   a nap's snooze.
@@ -42,7 +42,9 @@ from commutecompass.alarm_daemon import (
     inputs_from_states,
 )
 from commutecompass.alarm_state import ManualWake, load_last_publish, load_manual, save_manual
+from commutecompass.calendar_client import CalendarClient, CalendarFetchError
 from commutecompass.config import Config
+from commutecompass.models import Event
 from commutecompass.travel import TravelError, TravelState, clear_travel, read_travel, set_travel
 
 GEN_A = "a" * 32
@@ -73,17 +75,106 @@ def _daemon(tmp_path: Path, travel: Any, reader: Any, **kw: Any) -> AlarmDaemon:
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_publish_withheld_while_traveling(tmp_path: Path, dry_run: bool) -> None:
-    # Defect: wakes keep publishing to HA (or dry-run computes) while away.
+def test_home_publish_withheld_while_traveling(tmp_path: Path, dry_run: bool) -> None:
+    # Even an injected home provider must not supply a destination wake.
     cfg = _config(tmp_path)
-    set_travel(cfg, "Europe/London")
+    travel = set_travel(cfg, "Europe/London")
     provider = _provider({date(2026, 10, 15): [_plan(_nyc(2026, 10, 15, 8))]})
     with patch("commutecompass.ha_client.call_service", return_value=True) as cs, \
-            pytest.raises(AlarmTravelSuppressed):
+            patch.object(CalendarClient, "fetch_events", return_value=[]):
         publish(cfg, now=_nyc(2026, 10, 15, 5), plans_for_day=provider, dry_run=dry_run)
     cs.assert_not_called()
-    assert provider.calls == []  # Gate precedes wake computation.
+    assert provider.calls == []
     assert load_last_publish(cfg) is None
+
+    from commutecompass.travel_wake import load_destination
+
+    stored = load_destination(cfg, travel)
+    if dry_run:
+        assert stored is None
+    else:
+        assert stored is not None and stored.source == "fallback"
+        assert stored.wake_at == datetime(2026, 10, 15, 10, 23, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("hour", "minute", "owner", "ring_minute"), [
+    (18, 59, 15, 39),  # 03:59 Tokyo: still owned by the preceding planning day.
+    (19, 0, 16, 40),   # 04:00 Tokyo: new owner even though the ring is before 04:00.
+])
+def test_destination_calendar_wake_uses_event_start_and_local_owner(
+    tmp_path: Path, hour: int, minute: int, owner: int, ring_minute: int,
+) -> None:
+    cfg = _config(tmp_path, wake_lead_minutes=20)
+    cfg.alarm.window.prep_advance_minutes = 10
+    travel = set_travel(cfg, "Asia/Tokyo")
+    start = datetime(2026, 10, 15, hour, minute, tzinfo=UTC)
+    event = Event(id="early", calendar_id="c", calendar_name="C", title="Workshop",
+                  location_raw="Exhibit hall", start=start, end=start + timedelta(hours=1))
+
+    def fetch(calendars: Any, start: datetime, end: datetime) -> list[Event]:
+        return [event] if event.start < end and event.end > start else []
+
+    with patch.object(CalendarClient, "fetch_events", side_effect=fetch), \
+            patch("commutecompass.jobs.tomorrow.plan_window") as home_planner, \
+            patch("commutecompass.ha_client.call_service") as service:
+        result, _ = publish(cfg, now=datetime(2026, 10, 15, 13, tzinfo=UTC))  # 22:00 Tokyo
+    home_planner.assert_not_called()
+    service.assert_not_called()
+    assert result.source == "calendar" and result.day == date(2026, 10, owner)
+    assert result.wake_at == datetime(2026, 10, 15, 18, ring_minute, tzinfo=UTC)
+    assert result.deadline_at is None  # No commute window or shared advance.
+
+    from commutecompass.travel_wake import load_destination
+
+    stored = load_destination(cfg, travel)
+    assert stored is not None and stored.wake_at == result.wake_at
+    assert stored.deadline_at is None
+    set_travel(cfg, "Europe/London")
+    returned = set_travel(cfg, "Asia/Tokyo")
+    assert load_destination(cfg, returned) is None  # A zone match is not a generation match.
+
+
+@pytest.mark.parametrize(("evening", "first", "final", "outage"), [
+    ("2026-03-28", "2026-03-28T23:40Z", "2026-03-29T01:20Z", False),
+    ("2026-10-24", "2026-10-25T00:40Z", "2026-10-25T02:20Z", True),
+])
+def test_destination_fallback_crosses_dst_in_elapsed_time(
+    tmp_path: Path, evening: str, first: str, final: str, outage: bool,
+) -> None:
+    # Paris 03:30 belongs to yesterday. The 100-minute window crosses the gap/fold.
+    cfg = _config(tmp_path, fallback_time="03:30")
+    cfg.alarm.window.prep_advance_minutes = 10
+    cfg.alarm.window.first_alarm_lead_minutes = 100
+    set_travel(cfg, "Europe/Paris")
+    failure = CalendarFetchError("unavailable") if outage else None
+    with patch.object(CalendarClient, "fetch_events", return_value=[], side_effect=failure), \
+            patch("commutecompass.ha_client.call_service") as service:
+        result, _ = publish(cfg, now=datetime.fromisoformat(evening + "T20:00Z"))
+    service.assert_not_called()
+    assert result.source == "fallback" and result.day == date.fromisoformat(evening)
+    assert result.deadline_at == datetime.fromisoformat(final)
+    assert result.wake_at.astimezone(UTC) == datetime.fromisoformat(first)
+
+
+def test_destination_change_during_calendar_fetch_withholds_result(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    set_travel(cfg, "Europe/London")
+
+    def move(*args: Any, **kwargs: Any) -> list[Event]:
+        set_travel(cfg, "Asia/Tokyo")
+        return []
+
+    with patch.object(CalendarClient, "fetch_events", side_effect=move), \
+            patch("commutecompass.ha_client.call_service") as service, \
+            pytest.raises(AlarmTravelSuppressed):
+        publish(cfg, now=_nyc(2026, 10, 15, 5))
+    service.assert_not_called()
+    current = read_travel(cfg)
+    assert current.zone == "Asia/Tokyo"
+
+    from commutecompass.travel_wake import load_destination
+
+    assert load_destination(cfg, current) is None
 
 
 def test_publish_fails_closed_on_unreadable_travel_state(tmp_path: Path) -> None:
@@ -136,7 +227,13 @@ def test_pretravel_wake_is_never_retained_after_return(tmp_path: Path) -> None:
     control = compute_wake(cfg, _nyc(2026, 10, 15, 6), broken)
     assert control.source == "retained" and control.wake_at == old_wake
 
+    before = load_last_publish(cfg)
     set_travel(cfg, "Europe/London")
+    with patch.object(CalendarClient, "fetch_events", return_value=[]), \
+            patch("commutecompass.ha_client.call_service") as service:
+        publish(cfg, now=_nyc(2026, 10, 15, 6))
+    service.assert_not_called()
+    assert load_last_publish(cfg) == before  # Travel must neither overwrite nor erase history.
     cleared = clear_travel(cfg)
     # Neither "rearm pending" nor the new generation may adopt the old record.
     for generation in (None, cleared.generation):

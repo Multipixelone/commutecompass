@@ -72,6 +72,7 @@ from commutecompass.wake_delivery import Ledger
 from commutecompass.wake_socket import start_wake_socket
 
 if TYPE_CHECKING:
+    from commutecompass.alarm import WakeResult
     from commutecompass.bedroom_lighting import BedroomLightingTransport
     from commutecompass.config import AlarmConfig, Config
 
@@ -531,7 +532,8 @@ class AlarmCache:
             return validate_manual_snoozes(value) if value is not None else None
 
         return DaemonState(
-            delivery=Ledger.restore(raw["wake_delivery"]) if "wake_delivery" in raw else Ledger(),
+            delivery=Ledger.restore(raw["wake_delivery"], str(raw.get("travel_generation") or ""))
+            if "wake_delivery" in raw else Ledger(),
             manual_snoozes=count("manual_snoozes") if phase else None,
             pending_manual_snoozes=count("pending_manual_snoozes"),
             accepted_control_at=parse_ha_datetime(raw.get("accepted_control_at")),
@@ -1848,6 +1850,7 @@ class AlarmDaemon:
     wake_dismissed_command: str | None = None
     # Local authority, checked every tick independent of HA reachability.
     read_travel_state: Callable[[], TravelState] = TravelState
+    load_destination: Callable[[TravelState], WakeResult | None] | None = None
     load_publish: Callable[[], dict[str, object] | None] | None = None
     _io: ThreadPoolExecutor | None = field(default=None, init=False)
     _inbox: delivery.Inbox = field(default_factory=delivery.Inbox, init=False)
@@ -1899,6 +1902,12 @@ class AlarmDaemon:
                 final = _wake_final_at(state, Inputs(ha_ok=False), self.settings)
                 if final is not None:
                     deadlines.append(final)
+        if state.travel_mode == "away" and self._inbox.snapshot is not None:
+            for item in state.delivery.sessions:
+                if item["status"] == "pending":
+                    deadlines.append(datetime.fromisoformat(item["ring_at"]))
+                elif item["status"] == "active" and item["phase"] != "final":
+                    deadlines.append(datetime.fromisoformat(item["final_at"]))
         if not deadlines:
             return math.inf
         now = self.clock().astimezone(UTC)
@@ -2025,8 +2034,24 @@ class AlarmDaemon:
                 actions.insert(0, StartRing(self.state.active, self.state.active_kind,
                                             ring_profile(self.state, self.settings)))
         self.state = _advance_revision(before, self.state)
-        ledger = delivery.project(self.state, self.settings, control_inputs, now,
-                                  discard=discard, source=self._wake_source(control_inputs))
+        ledger = before.delivery
+        confirmed = travel is not None and travel == travel_before_poll
+        if confirmed and travel is not None:
+            ledger = ledger.scoped(travel.generation, silent=travel.zone is not None)
+        if ledger.silent:
+            plan = None
+            if confirmed and travel is not None and self.load_destination is not None:
+                try:
+                    plan = self.load_destination(travel)
+                except TravelError:
+                    logger.warning("alarm daemon: destination plan unavailable; retaining session")
+                confirmed = self._read_travel() == travel
+            ledger = delivery.destination(ledger, self.settings, control_inputs, now, plan,
+                                          enabled=self.state.enabled, confirmed=confirmed)
+        else:
+            ledger = delivery.project(replace(self.state, delivery=ledger), self.settings,
+                                      control_inputs, now, discard=discard,
+                                      source=self._wake_source(control_inputs))
         # Promote the pending wake identity into desktop session history as well.
         if (self.state.session and self.state.active_kind == "wake"
                 and not _same_instant(self.state.active, scheduled_before.active)):
@@ -2043,7 +2068,7 @@ class AlarmDaemon:
             logger.warning("alarm daemon: cache unavailable; withholding wake instructions")
         else:
             self._delivery_dirty = False
-            if ledger.available:
+            if ledger.available and (confirmed or (not ledger.silent and travel_mode == "unknown")):
                 self._inbox.snapshot = ledger, now.astimezone(UTC)
         before_audio = self.state
         for action in actions:
@@ -2141,6 +2166,17 @@ class AlarmDaemon:
 
     def handle_wake(self, path: str, installation: str,
                     body: delivery.Doc | None = None) -> delivery.Reply:
+        # A travel transition can race the next poll. Never return the previous
+        # generation's live instructions while waiting for the loop to retire them.
+        snapshot = self._inbox.snapshot
+        if path == "/v1/wake" and snapshot and any(
+            "ring_id" in item for item in snapshot[0].sessions
+        ):
+            ledger = snapshot[0]
+            travel = self._read_travel()
+            if (travel is None or travel.rearm_pending or travel.generation != ledger.generation
+                    or ledger.silent != (travel.zone is not None)):
+                return 503, {"version": 1, "error": "unavailable"}
         return self._inbox.handle(path, installation, body, self.clock().astimezone(UTC))
 
     def drain_wake_commands(self) -> None:
@@ -2152,8 +2188,12 @@ class AlarmDaemon:
         travel = self._read_travel()
         now = self.clock().astimezone(UTC)
         if (not self._running or snapshot is None or snapshot[0] != before.delivery
-                or travel is None or travel.zone is not None or travel.rearm_pending
-                or travel.generation != before.travel_generation or self._activity_pressed is not None
+                or travel is None or travel.rearm_pending
+                or before.travel_mode != ("away" if travel.zone is not None else "home")
+                or before.delivery.silent != (travel.zone is not None)
+                or travel.generation != before.delivery.generation
+                or travel.generation != before.travel_generation
+                or (not before.delivery.silent and self._activity_pressed is not None)
                 or not snapshot[1] <= now < snapshot[1] + delivery.TTL):
             return delivery.unavailable()
         if command.path == "/v1/wake/registration":
@@ -2173,7 +2213,7 @@ class AlarmDaemon:
         self.state = updated
         changed = updated.delivery.revision != before.delivery.revision
         self._inbox.snapshot = updated.delivery, now if changed else snapshot[1]
-        if changed:
+        if changed and not before.delivery.silent:
             self._stop_audio()
             self._handled_pending = None
             if updated.mode == "idle":
@@ -2373,6 +2413,7 @@ def build_daemon(config: Config) -> AlarmDaemon:
     from commutecompass.alarm import require_ha
     from commutecompass.alarm_state import load_last_publish
     from commutecompass.ha_client import call_service
+    from commutecompass.travel_wake import load_destination
 
     cfg = config.alarm
     base_url, token = require_ha(config)
@@ -2448,6 +2489,7 @@ def build_daemon(config: Config) -> AlarmDaemon:
 
     return AlarmDaemon(
         read_travel_state=lambda: read_travel(config),
+        load_destination=lambda travel: load_destination(config, travel),
         load_publish=lambda: load_last_publish(config),
         reader=HAReader(base_url, token, cfg, lighting.observe if lighting is not None else None).read,
         wake_dismissed_command=wake_hook or None,

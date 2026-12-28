@@ -62,18 +62,15 @@ class AlarmConfigError(AlarmError):
 
 
 class AlarmTravelSuppressed(AlarmError):
-    """Publication withheld: traveling, or travel state unreadable (fail closed)."""
+    """Publication withheld: travel state changed or unreadable (fail closed)."""
 
 
 def _travel_gate(config: Config) -> TravelState:
-    """Read the home generation, failing closed before wake computation."""
+    """Read the current generation, failing closed before wake computation."""
     try:
-        state = read_travel(config)
+        return read_travel(config)
     except TravelError as exc:
         raise AlarmTravelSuppressed("travel state unreadable; alarm publication withheld") from exc
-    if state.zone is not None:
-        raise AlarmTravelSuppressed("traveling; alarm publication withheld")
-    return state
 
 
 def _safe_plan_error(plan_error: str | None) -> str:
@@ -1101,7 +1098,8 @@ def publish(
     via :func:`publish_v1` (never the legacy script), and an unconfirmed
     commit raises :class:`AlarmError` instead of returning False. Raises
     :class:`AlarmConfigError` when HA is not configured (not on dry-run), and
-    :class:`AlarmTravelSuppressed` while traveling or if travel state is unreadable.
+    :class:`AlarmTravelSuppressed` if travel state changes or is unreadable.
+    While away, publication means private destination storage, not HA or delivery.
     A successful fresh home publication can resume local wakes after travel.
 
     Set ``stdout_relay=False`` when stdout is not connected to a notification
@@ -1114,6 +1112,10 @@ def publish(
     # Read live travel state before any dry-run database copy or fallback.
     travel = _travel_gate(config)
     _now = now or now_nyc()
+    if travel.zone is not None:
+        from commutecompass.travel_wake import publish_destination
+
+        return publish_destination(config, travel, _now, dry_run=dry_run), not dry_run
     if not dry_run:
         base_url, token = require_ha(config)
         v1 = config.alarm.schedule_contract == "v1"
@@ -1232,7 +1234,7 @@ def publish(
     if dry_run:
         return result, False
     # Catch travel transitions during computation before any HA publication.
-    if _travel_gate(config).generation != travel.generation:
+    if _travel_gate(config) != travel:
         raise AlarmTravelSuppressed(
             "travel state changed during computation; alarm publication withheld"
         )

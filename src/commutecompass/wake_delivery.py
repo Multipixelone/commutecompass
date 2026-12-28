@@ -17,6 +17,7 @@ from uuid import uuid4
 from commutecompass.alarm_contract import MANUAL_SNOOZE_SECONDS, format_utc
 
 if TYPE_CHECKING:
+    from commutecompass.alarm import WakeResult
     from commutecompass.alarm_daemon import DaemonState, Inputs, Settings
 
 Doc = dict[str, Any]
@@ -45,6 +46,22 @@ class Ledger:
     registrations: dict[str, Doc] = field(default_factory=dict)
     requests: dict[str, Doc] = field(default_factory=dict)
 
+    generation: str = ""
+    silent: bool = False
+    consumed: list[str] = field(default_factory=list)
+
+    def scoped(self, generation: str, *, silent: bool) -> Ledger:
+        """Retire old instructions and fence duplicate replies, retaining request IDs."""
+        if not self.available or (self.generation == generation and self.silent == silent):
+            return self
+        terminals = [s for s in self.sessions if "ring_id" not in s]
+        terminals.extend({"session_id": slot["live"]["session_id"], "status": "withdrawn"}
+                         for slot in self.slots.values())
+        return Ledger(
+            revision=self.revision + bool(self.slots), generation=generation, silent=silent,
+            sessions=terminals[-32:], requests={k: {"installation": None} for k in self.requests},
+        )
+
     @property
     def available(self) -> bool:
         return 1 <= self.revision < 2**53
@@ -55,18 +72,25 @@ class Ledger:
         return cls(revision=2**53)
 
     @classmethod
-    def restore(cls, raw: object) -> Ledger:
+    def restore(cls, raw: object, legacy_generation: str = "") -> Ledger:
         # Never restart at revision one on malformed delivery metadata. Preserve
         # desktop scheduling and withhold wake publication until repaired.
         try:
             if not isinstance(raw, dict):
                 raise TypeError
-            if raw.keys() != {"revision", "sessions", "slots", "requests", "registrations"}:
+            legacy = {"revision", "sessions", "slots", "requests", "registrations"}
+            if raw.keys() not in (legacy, legacy | {"generation", "silent", "consumed"}):
                 raise ValueError
+            if raw.keys() == legacy:
+                raw = dict(raw, generation=legacy_generation)
             saved = cls(**raw)
             if (
                 type(saved.revision) is not int
                 or not 1 <= saved.revision < 2**53
+                or not isinstance(saved.generation, str)
+                or type(saved.silent) is not bool
+                or not isinstance(saved.consumed, list)
+                or not all(datetime.fromisoformat(key).tzinfo for key in saved.consumed)
                 or not isinstance(saved.sessions, list)
                 or len(saved.sessions) > 32
                 or not all(
@@ -274,6 +298,82 @@ def project(
     )
 
 
+def _silent_update(ledger: Ledger, slots: dict[str, Doc], consumed: list[str],
+                   *, completed: str | None = None) -> Ledger:
+    sessions = [slot["live"] for _, slot in sorted(slots.items())]
+    terminals = [s for s in ledger.sessions if "ring_id" not in s]
+    for key, old in ledger.slots.items():
+        if key not in slots:
+            terminals.append({"session_id": old["live"]["session_id"],
+                              "status": "completed" if key == completed else "withdrawn"})
+    sessions.extend(terminals[-(32 - len(sessions)):])
+    changed = sessions != ledger.sessions
+    return replace(ledger, slots=slots, sessions=sessions, consumed=consumed,
+                   revision=ledger.revision + changed,
+                   registrations={} if changed else ledger.registrations)
+
+
+def _final(item: Doc) -> Doc:
+    return dict(item, phase="final", ring_id=item["final_ring_id"], ring_at=item["final_at"],
+                remaining=0, next_ring_id=None)
+
+
+def destination(ledger: Ledger, settings: Settings, inputs: Inputs, now: datetime,
+                plan: WakeResult | None, *, enabled: bool, confirmed: bool) -> Ledger:
+    """Advance only paired identities. A missing candidate never cancels a live final."""
+    if not ledger.available:
+        return ledger
+    now = now.astimezone(UTC)
+    skip = format_utc(inputs.skipped_at) if inputs.ha_ok and inputs.skipped_at else None
+    consumed = [key for key in ledger.consumed if datetime.fromisoformat(key) >= now - HORIZON]
+    if skip and skip not in consumed:
+        consumed.append(skip)
+    slots: dict[str, Doc] = {}
+    for key, slot in ledger.slots.items():
+        item = slot["live"]
+        final = datetime.fromisoformat(item["final_at"])
+        if not enabled or key == skip or final < now - HORIZON:
+            if key not in consumed:
+                consumed.append(key)
+            continue
+        if confirmed:
+            if now >= datetime.fromisoformat(key):
+                item = dict(item, status="active")
+            if now >= final:
+                item = _final(item)
+        slots[key] = dict(slot, live=item)
+
+    if (confirmed and enabled and inputs.ha_ok and inputs.enabled is True and plan
+            and plan.source in ("calendar", "fallback")):
+        first = plan.wake_at.astimezone(UTC)
+        end = (plan.deadline_at or first).astimezone(UTC)
+        interval = MANUAL_SNOOZE_SECONDS
+        if plan.deadline_at and settings.window:
+            end -= settings.window.deadline_lead
+            interval = int(settings.window.snooze.total_seconds())
+        key = format_utc(first)
+        if (key not in consumed and key not in slots and interval in (390, 600)
+                and now - HORIZON <= first <= end <= now + HORIZON
+                and end >= now - settings.stale_limit
+                and not any(s["live"]["status"] == "active" and
+                            datetime.fromisoformat(s["live"]["final_at"]) >= first
+                            for s in slots.values())):
+            # Replace a pending publication, never the active window it follows.
+            slots = {k: s for k, s in slots.items() if s["live"]["status"] == "active"}
+            live: Doc = {"session_id": uuid4().hex, "status": "pending" if first > now else "active",
+                             "source": plan.source, "phase": "first", "ring_id": uuid4().hex,
+                             "ring_at": key, "final_ring_id": uuid4().hex, "final_at": format_utc(end),
+                             "sound": "shared", "snooze_seconds": interval, "remaining": None,
+                             "next_ring_id": uuid4().hex}
+            slots[key] = {"live": _final(live) if first == end or now >= end else live, "spent": 0}
+    # At most one active wake: a later due wake supersedes yesterday's final.
+    active = sorted(k for k, slot in slots.items() if slot["live"]["status"] == "active")
+    for old in active[:-1]:
+        del slots[old]
+        consumed.append(old)
+    return _silent_update(ledger, slots, consumed)
+
+
 def registration(
     ledger: Ledger, installation: str, body: Doc, now: datetime
 ) -> tuple[Ledger, Reply]:
@@ -347,6 +447,11 @@ def decide_action(
     request = body["request_id"]
     previous = ledger.requests.get(request)
     if previous:
+        if ledger.silent and (not state.enabled or any(
+            s["session_id"] == body["session_id"] and s["status"] == "withdrawn"
+            for s in ledger.sessions
+        )):
+            return state, rejected()
         if previous["installation"] == installation and previous["body"] == body:
             return state, (200, deepcopy(previous["reply"]))
         return state, rejected()
@@ -356,18 +461,37 @@ def decide_action(
     if (
         not item
         or body["revision"] != ledger.revision
-        or state.mode != "ringing"
-        or state.active_kind != "wake"
-        or not state.session
-        or state.session.id != item["session_id"]
-        or state.travel_mode != "home"
+        or state.travel_mode != ("away" if ledger.silent else "home")
         or not state.enabled
         or any(body[k] != item[k] for k in ("session_id", "ring_id", "phase"))
         or tap < datetime.fromisoformat(item["ring_at"])
     ):
         return state, rejected()
     final = datetime.fromisoformat(item["final_at"])
-    if body["action"] == "snooze" and body["confirmed"] is False:
+    snooze = body["action"] == "snooze" and body["confirmed"] is False
+    dismiss = body["action"] == "dismiss_final" and body["confirmed"] is True
+    if ledger.silent:
+        key = next(k for k, slot in ledger.slots.items() if slot["live"] == item)
+        slots = dict(ledger.slots)
+        slot = slots.pop(key)
+        if (snooze and item["next_ring_id"] and max(now, tap) < final
+                and now >= datetime.fromisoformat(item["ring_at"])):
+            until = tap + timedelta(seconds=item["snooze_seconds"])
+            live = _final(item) if until >= final else dict(
+                item, phase="snooze", ring_at=format_utc(until), ring_id=item["next_ring_id"],
+                next_ring_id=uuid4().hex,
+            )
+            slots[key] = {"live": live, "spent": slot["spent"] + 1}
+            projected = _silent_update(ledger, slots, ledger.consumed)
+        elif dismiss and item["phase"] == "final" and now >= final:
+            projected = _silent_update(ledger, slots, [*ledger.consumed, key], completed=key)
+        else:
+            return state, rejected()
+        return _accepted(state, projected, installation, body, now)
+    if (state.mode != "ringing" or state.active_kind != "wake" or not state.session
+            or state.session.id != item["session_id"]):
+        return state, rejected()
+    if snooze:
         if (
             state.phase != "window"
             or not item["next_ring_id"]
@@ -385,7 +509,7 @@ def decide_action(
             accepted_control_at=tap,
             ring=ring,
         )
-    elif body["action"] == "dismiss_final" and body["confirmed"] is True:
+    elif dismiss:
         if state.phase != "final" or item["phase"] != "final" or now < final:
             return state, rejected()
         updated = replace(
@@ -399,6 +523,13 @@ def decide_action(
         return state, rejected()
     updated = _advance_revision(state, updated)
     projected = project(updated, settings, Inputs(ha_ok=False), now)
+    return _accepted(state, projected, installation, body, now, updated=updated)
+
+
+def _accepted(state: DaemonState, projected: Ledger, installation: str, body: Doc,
+              now: datetime, *, updated: DaemonState | None = None) -> tuple[DaemonState, Reply]:
+    ledger = state.delivery
+    request = body["request_id"]
     pull = projected.pull(installation, now, now)
     if pull is None or projected.revision <= ledger.revision:
         return state, rejected()
@@ -413,7 +544,8 @@ def decide_action(
         for k, v in ledger.requests.items()
     }
     requests[request] = {"installation": installation, "body": body, "reply": result}
-    return replace(updated, delivery=replace(projected, requests=requests)), (200, deepcopy(result))
+    committed = replace(updated or state, delivery=replace(projected, requests=requests))
+    return committed, (200, deepcopy(result))
 
 
 @dataclass(frozen=True)

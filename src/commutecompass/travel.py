@@ -78,12 +78,12 @@ def read_travel(config: Config) -> TravelState:
     return _read_state(_state_path(_resolved_db(config)))
 
 
-def _read_state(path: Path) -> TravelState:
+def _read_private(path: Path) -> bytes | None:
     try:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            return TravelState()
+            return None
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_STATE_BYTES:
@@ -95,6 +95,13 @@ def _read_state(path: Path) -> TravelState:
         raise TravelError("could not read travel state") from exc
     if len(raw) > _MAX_STATE_BYTES:
         raise TravelError("travel state is too large")
+    return raw
+
+
+def _read_state(path: Path) -> TravelState:
+    raw = _read_private(path)
+    if raw is None:
+        return TravelState()
     try:
         data = json.loads(raw.decode("utf-8"))
         if (
@@ -152,6 +159,10 @@ def _write_state(path: Path, state: TravelState) -> None:
         "rearm_pending": state.rearm_pending,
         "changed_at": state.changed_at.isoformat(),
     }
+    _write_private(path, data)
+
+
+def _write_private(path: Path, data: object) -> None:
     temporary: Path | None = None
     try:
         # NamedTemporaryFile creates the replacement with mode 0600.

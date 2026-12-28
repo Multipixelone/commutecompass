@@ -467,13 +467,31 @@ def _travel_state(cfg: Config) -> TravelState:
     raise AssertionError("travel error handler must exit")
 
 
-def _travel_paused(cfg: Config, *, manual: bool = False) -> bool:
+def _refresh_destination(cfg: Config, state: TravelState) -> None:
+    from commutecompass.alarm import AlarmError
+    from commutecompass.timeutil import now_nyc
+    from commutecompass.travel_wake import publish_destination
+
+    if not cfg.alarm.enabled:
+        return
+    try:
+        result = publish_destination(cfg, state, now_nyc())
+    except AlarmError as exc:
+        click.echo(f"Destination planning failed: {exc}", err=True)
+        sys.exit(EXIT_TRANSIENT)
+    if result.warning:
+        click.echo(f"Warning: {result.warning}", err=True)
+
+
+def _travel_paused(cfg: Config, *, manual: bool = False, refresh_wake: bool = False) -> bool:
     state = _travel_state(cfg)
     if state.zone is None:
         return False
     # Skill scripts explicitly opt in; systemd and cron must stay silent.
     if manual or sys.stderr.isatty() or os.environ.get("COMMUTECOMPASS_INTERACTIVE") == "1":
         click.echo(f"Paused while traveling ({state.zone}). Run `travel clear` when back home.")
+    elif refresh_wake:
+        _refresh_destination(cfg, state)
     return True
 
 
@@ -492,8 +510,9 @@ def travel_set(ctx: click.Context, zone: str) -> None:
     cfg = _load_config(ctx.obj["config_path"])
     with _travel_errors():
         state = set_travel(cfg, zone)
-    click.echo(f"Travel mode: away ({state.zone}). NYC commute and wake jobs are paused.")
+    click.echo(f"Travel mode: away ({state.zone}). NYC commute jobs and home wakes are paused.")
     click.echo("Already-armed phone or Home Assistant alarms are not canceled; check them separately.")
+    _refresh_destination(cfg, state)
 
 
 @travel.command(name="status")
@@ -624,7 +643,7 @@ def tomorrow(ctx: click.Context, dry_run: bool) -> None:
     from commutecompass.jobs.tomorrow import run_report
 
     with nullcontext() if dry_run else _planning(cfg):
-        if _travel_paused(cfg, manual=dry_run):
+        if _travel_paused(cfg, manual=dry_run, refresh_wake=True):
             return
         report = run_report(cfg, dry_run=dry_run)
     if report.failure is not None:
@@ -697,7 +716,7 @@ def alarm_publish(ctx: click.Context, dry_run: bool) -> None:
     """Compute the next morning wake and publish it to HA."""
     cfg = _load_config(ctx.obj["config_path"])
     with nullcontext() if dry_run else _planning(cfg):
-        if _travel_paused(cfg, manual=dry_run):
+        if _travel_paused(cfg, manual=dry_run, refresh_wake=True):
             return
         _alarm_publish_result(cfg, dry_run=dry_run, summary_to_stderr=True)
 
