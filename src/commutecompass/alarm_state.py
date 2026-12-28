@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from commutecompass.alarm_contract import validate_manual_snoozes
 from commutecompass.config import Config
@@ -177,22 +178,24 @@ def _wall_time(value: str) -> time:
     raise ValueError("manual deadline must be HH:MM or a time such as 9am/9:30am")
 
 
-def _occurrences(day: date, wall: time) -> list[datetime]:
+def _occurrences(day: date, wall: time, zone: ZoneInfo) -> list[datetime]:
     """Validate a local wall time by UTC round-trip; preserve both fold instants."""
     naive = datetime.combine(day, wall)
     candidates: dict[datetime, datetime] = {}
     for fold in (0, 1):
-        candidate = naive.replace(tzinfo=NYC_TZ, fold=fold)
+        candidate = naive.replace(tzinfo=zone, fold=fold)
         instant = candidate.astimezone(UTC)
-        if instant.astimezone(NYC_TZ).replace(tzinfo=None) == naive:
+        if instant.astimezone(zone).replace(tzinfo=None) == naive:
             candidates[instant] = candidate
     if not candidates:
-        raise ValueError("manual deadline falls in an America/New_York DST gap")
+        raise ValueError(f"manual deadline falls in an {zone.key} DST gap")
     return [candidates[instant] for instant in sorted(candidates)]
 
 
-def parse_manual_deadline(value: str, date_value: date | None, now: datetime) -> datetime:
-    """Parse a NYC wall time into a strictly future departure deadline.
+def parse_manual_deadline(
+    value: str, date_value: date | None, now: datetime, *, zone: ZoneInfo = NYC_TZ,
+) -> datetime:
+    """Parse a local wall time into a strictly future departure deadline.
 
     With no date, select today's next absolute occurrence (including the second
     fall-back occurrence), otherwise tomorrow's. Explicit dates never roll
@@ -202,10 +205,10 @@ def parse_manual_deadline(value: str, date_value: date | None, now: datetime) ->
     """
     now_utc = _aware(now)
     wall = _wall_time(value)
-    day = date_value if date_value is not None else now.astimezone(NYC_TZ).date()
-    for candidate in _occurrences(day, wall):
+    day = date_value if date_value is not None else now.astimezone(zone).date()
+    for candidate in _occurrences(day, wall, zone):
         if candidate.astimezone(UTC) > now_utc:
             return candidate
     if date_value is not None:
         raise ValueError("manual deadline must be in the future")
-    return _occurrences(day + timedelta(days=1), wall)[0]
+    return _occurrences(day + timedelta(days=1), wall, zone)[0]

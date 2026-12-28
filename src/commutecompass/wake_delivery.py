@@ -303,7 +303,7 @@ def _silent_update(ledger: Ledger, slots: dict[str, Doc], consumed: list[str],
     sessions = [slot["live"] for _, slot in sorted(slots.items())]
     terminals = [s for s in ledger.sessions if "ring_id" not in s]
     for key, old in ledger.slots.items():
-        if key not in slots:
+        if key not in slots or slots[key]["live"]["session_id"] != old["live"]["session_id"]:
             terminals.append({"session_id": old["live"]["session_id"],
                               "status": "completed" if key == completed else "withdrawn"})
     sessions.extend(terminals[-(32 - len(sessions)):])
@@ -344,15 +344,23 @@ def destination(ledger: Ledger, settings: Settings, inputs: Inputs, now: datetim
         slots[key] = dict(slot, live=item)
 
     if (confirmed and enabled and inputs.ha_ok and inputs.enabled is True and plan
-            and plan.source in ("calendar", "fallback")):
+            and plan.source in ("calendar", "fallback", "manual")):
         first = plan.wake_at.astimezone(UTC)
         end = (plan.deadline_at or first).astimezone(UTC)
         interval = MANUAL_SNOOZE_SECONDS
-        if plan.deadline_at and settings.window:
+        budget = plan.manual_snoozes if plan.source == "manual" else None
+        if budget is None and plan.deadline_at and settings.window:
             end -= settings.window.deadline_lead
             interval = int(settings.window.snooze.total_seconds())
         key = format_utc(first)
-        if (key not in consumed and key not in slots and interval in (390, 600)
+        pending = slots.get(key, {}).get("live")
+        # A manual edit can change the final or budget without moving the first ring.
+        replace_pending = pending is not None and pending["status"] == "pending" and (
+            pending["source"] != plan.source or pending["final_at"] != format_utc(end)
+            or pending["remaining"] != (0 if first == end else budget)
+            or pending["snooze_seconds"] != interval
+        )
+        if (key not in consumed and (key not in slots or replace_pending) and interval in (390, 600)
                 and now - HORIZON <= first <= end <= now + HORIZON
                 and end >= now - settings.stale_limit
                 and not any(s["live"]["status"] == "active" and
@@ -363,7 +371,7 @@ def destination(ledger: Ledger, settings: Settings, inputs: Inputs, now: datetim
             live: Doc = {"session_id": uuid4().hex, "status": "pending" if first > now else "active",
                              "source": plan.source, "phase": "first", "ring_id": uuid4().hex,
                              "ring_at": key, "final_ring_id": uuid4().hex, "final_at": format_utc(end),
-                             "sound": "shared", "snooze_seconds": interval, "remaining": None,
+                             "sound": "shared", "snooze_seconds": interval, "remaining": budget,
                              "next_ring_id": uuid4().hex}
             slots[key] = {"live": _final(live) if first == end or now >= end else live, "spent": 0}
     # At most one active wake: a later due wake supersedes yesterday's final.
@@ -474,12 +482,13 @@ def decide_action(
         key = next(k for k, slot in ledger.slots.items() if slot["live"] == item)
         slots = dict(ledger.slots)
         slot = slots.pop(key)
-        if (snooze and item["next_ring_id"] and max(now, tap) < final
+        if (snooze and item["next_ring_id"] and item["remaining"] != 0 and max(now, tap) < final
                 and now >= datetime.fromisoformat(item["ring_at"])):
             until = tap + timedelta(seconds=item["snooze_seconds"])
+            remaining = None if item["remaining"] is None else item["remaining"] - 1
             live = _final(item) if until >= final else dict(
                 item, phase="snooze", ring_at=format_utc(until), ring_id=item["next_ring_id"],
-                next_ring_id=uuid4().hex,
+                remaining=remaining, next_ring_id=uuid4().hex if remaining != 0 else None,
             )
             slots[key] = {"live": live, "spent": slot["spent"] + 1}
             projected = _silent_update(ledger, slots, ledger.consumed)

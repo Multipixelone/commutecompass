@@ -1090,6 +1090,8 @@ def publish(
     dry_run: bool = False,
     plans_for_day: PlansProvider | None = None,
     stdout_relay: bool = True,
+    destination_state: TravelState | None = None,
+    destination_manual: ManualWake | None = None,
 ) -> tuple[WakeResult, bool]:
     """Compute the wake and POST it to ``[alarm].publish_script``.
 
@@ -1100,6 +1102,8 @@ def publish(
     :class:`AlarmConfigError` when HA is not configured (not on dry-run), and
     :class:`AlarmTravelSuppressed` if travel state changes or is unreadable.
     While away, publication means private destination storage, not HA or delivery.
+    Supplying ``destination_state`` binds a manual edit to that travel snapshot;
+    omitting ``destination_manual`` on such an edit clears the destination intent.
     A successful fresh home publication can resume local wakes after travel.
 
     Set ``stdout_relay=False`` when stdout is not connected to a notification
@@ -1112,10 +1116,16 @@ def publish(
     # Read live travel state before any dry-run database copy or fallback.
     travel = _travel_gate(config)
     _now = now or now_nyc()
+    if ((destination_state is not None or destination_manual is not None)
+            and (travel.zone is None or travel != destination_state)):
+        raise AlarmTravelSuppressed("travel changed; manual destination wake withheld")
     if travel.zone is not None:
         from commutecompass.travel_wake import publish_destination
 
-        return publish_destination(config, travel, _now, dry_run=dry_run), not dry_run
+        return publish_destination(
+            config, travel, _now, dry_run=dry_run, manual=destination_manual,
+            clear=destination_state is not None and destination_manual is None,
+        ), not dry_run
     if not dry_run:
         base_url, token = require_ha(config)
         v1 = config.alarm.schedule_contract == "v1"

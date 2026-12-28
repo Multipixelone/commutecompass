@@ -95,6 +95,22 @@ def test_destination_window_registration_snooze_and_recovery(away: AwayRig) -> N
     away.assert_silent()
 
 
+def test_destination_manual_budget_reaches_phone_only(away: AwayRig) -> None:
+    away.plans[AWAY.generation] = WakeResult(
+        m(-20), D.date(), source="manual", deadline_at=D, deadline_source="manual",
+        manual_deadline_at=D, manual_snoozes=2,
+    )
+    active = away.tick(m(-20))
+    first = session(active)
+    assert first["source"] == "manual" and first["remaining"] == 2
+    assert first["final_at"] == format_utc(D)
+    status, reply = away.post(action(active, m(-20)))
+    assert status == 200
+    snoozed = session(reply["state"])
+    assert snoozed["remaining"] == 1 and snoozed["ring_at"] == format_utc(m(-10))
+    away.assert_silent()
+
+
 def test_calendar_single_final_requires_confirmation_and_stays_completed(away: AwayRig) -> None:
     away.plans[AWAY.generation] = WakeResult(D, D.date(), next_event="Private appointment")
     doc = away.tick(m(-1))

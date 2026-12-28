@@ -755,8 +755,8 @@ def _alarm_publish_result(
 
 
 @alarm.command(name="wake")
-@click.option("--leave", help="Leave deadline in NYC time (HH:MM, 9am or 9:30am).")
-@click.option("--date", "date_value", help="NYC deadline date (YYYY-MM-DD).")
+@click.option("--leave", help="Deadline in destination time or NYC at home (HH:MM, 9am or 9:30am).")
+@click.option("--date", "date_value", help="Local deadline date (YYYY-MM-DD).")
 @click.option("--force", is_flag=True, help="Select this deadline even over an earlier calendar wake.")
 @click.option(
     "--snoozes", type=click.IntRange(0, MAX_MANUAL_SNOOZES),
@@ -784,7 +784,7 @@ def alarm_wake(
                    "[--snoozes 0..12 [--allow-late]] OR --clear", err=True)
         sys.exit(EXIT_USAGE)
     with _planning(cfg):
-        if _travel_paused(cfg, manual=True):
+        if os.environ.get("COMMUTECOMPASS_INTERACTIVE") == "1" and _travel_paused(cfg):
             return
         _alarm_wake_apply(cfg, leave, date_value, force, clear, snoozes, allow_late)
 
@@ -793,38 +793,55 @@ def _alarm_wake_apply(
     cfg: Config, leave: str | None, date_value: str | None, force: bool, clear: bool,
     snoozes: int | None, allow_late: bool,
 ) -> None:
-    from datetime import date
+    from datetime import UTC, date
+    from zoneinfo import ZoneInfo
 
+    from commutecompass.alarm import AlarmError, manual_first_alarm, publish
     from commutecompass.alarm_state import (
         ManualWake,
         clear_manual,
         parse_manual_deadline,
         save_manual,
     )
-    from commutecompass.timeutil import now_nyc
+    from commutecompass.timeutil import NYC_TZ, now_nyc
 
-    if clear:
-        clear_manual(cfg)
-    else:
+    travel = _travel_state(cfg)
+    zone = ZoneInfo(travel.zone) if travel.zone else NYC_TZ
+    now = now_nyc()
+    intent = None
+    if not clear:
         try:
             day = date.fromisoformat(date_value) if date_value is not None else None
             if day is not None and day.isoformat() != date_value:
                 raise ValueError("date must be YYYY-MM-DD")
             assert leave is not None
-            from datetime import UTC
-
-            from commutecompass.alarm import manual_first_alarm
-
-            now = now_nyc()
-            deadline = parse_manual_deadline(leave, day, now)
+            deadline = (parse_manual_deadline(leave, day, now, zone=zone) if travel.zone
+                        else parse_manual_deadline(leave, day, now))
             intent = ManualWake(deadline_at=deadline, force=force, manual_snoozes=snoozes)
-            first = manual_first_alarm(intent, cfg)
+            first = manual_first_alarm(intent, cfg).astimezone(zone)
             if (snoozes is not None and first.astimezone(UTC) < now.astimezone(UTC)
                     and not allow_late):
                 raise ValueError("calculated first ring is in the past; use --allow-late explicitly")
         except ValueError as exc:
             click.echo(f"Error: {exc}", err=True)
             sys.exit(EXIT_USAGE)
+    if travel.zone is not None:
+        try:
+            result, _ = publish(cfg, now=now, destination_state=travel, destination_manual=intent)
+        except AlarmError as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(EXIT_TRANSIENT)
+        click.echo(f"Phone-only wake ({zone.key}): {result.wake_at.astimezone(zone).isoformat()} "
+                   f"({result.source}); delivery not verified.")
+        if intent is not None:
+            click.echo(f"Manual deadline: {intent.deadline_at.isoformat()}; "
+                       f"snoozes: {snoozes if snoozes is not None else 'configured'}")
+        if result.warning:
+            click.echo(f"Warning: {result.warning}", err=True)
+        return
+    if intent is None:
+        clear_manual(cfg)
+    else:
         save_manual(cfg, intent)
         if snoozes is not None:
             click.echo(f"Pending manual: first ring {first.isoformat()}, final {deadline.isoformat()}, "

@@ -156,6 +156,29 @@ def test_destination_fallback_crosses_dst_in_elapsed_time(
     assert result.wake_at.astimezone(UTC) == datetime.fromisoformat(first)
 
 
+def test_forced_destination_manual_preserves_earlier_civil_morning(tmp_path: Path) -> None:
+    from commutecompass.travel_wake import load_destination, publish_destination
+
+    cfg = _config(tmp_path)
+    travel = set_travel(cfg, "Asia/Tokyo")
+    # 09:00 today and 03:30 tomorrow share one 04:00 planning day, not a civil morning.
+    now = datetime(2026, 10, 14, 21, tzinfo=UTC)
+    start = datetime(2026, 10, 15, 0, tzinfo=UTC)
+    event = Event(id="early", calendar_id="c", calendar_name="C", title="Workshop",
+                  location_raw="Exhibit hall", start=start, end=start + timedelta(hours=1))
+    final = datetime(2026, 10, 15, 18, 30, tzinfo=UTC)
+    manual = ManualWake(final, force=True, manual_snoozes=2)
+    with patch.object(CalendarClient, "fetch_events", return_value=[event]):
+        publish_destination(cfg, travel, now, manual=manual)
+        stored = load_destination(cfg, travel)
+        assert stored is not None and stored.source == "calendar" and stored.wake_at == start
+        assert stored.manual_snoozes is None
+        # Once the earlier morning has elapsed, refresh must still know the later intent.
+        later = publish_destination(cfg, travel, start + timedelta(hours=5))
+    assert later.source == "manual" and later.deadline_at == final
+    assert later.manual_snoozes == 2
+
+
 def test_destination_change_during_calendar_fetch_withholds_result(tmp_path: Path) -> None:
     cfg = _config(tmp_path)
     set_travel(cfg, "Europe/London")

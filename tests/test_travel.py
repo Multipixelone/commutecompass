@@ -237,7 +237,9 @@ def test_automatic_travel_publication_refreshes_only_destination(
     assert load_destination(cfg, read_travel(cfg)) is not None
 
 
-@pytest.mark.parametrize("args", [("tomorrow",), ("alarm", "publish")])
+@pytest.mark.parametrize("args", [
+    ("tomorrow",), ("alarm", "publish"), ("alarm", "wake", "--leave", "10am"),
+])
 def test_interactive_travel_publication_stays_paused(
     invoke: Callable[..., Result], cfg: Config, monkeypatch: pytest.MonkeyPatch,
     args: tuple[str, ...],
@@ -255,13 +257,12 @@ def test_interactive_travel_publication_stays_paused(
     (("refresh",), "commutecompass.jobs.morning.run"),
     (("tomorrow", "--dry-run"), "commutecompass.jobs.tomorrow.run_report"),
     (("alarm", "publish", "--dry-run"), "commutecompass.alarm.publish"),
-    (("alarm", "wake", "--leave", "10am"), "commutecompass.alarm.publish"),
 ])
 def test_manual_commands_explain_pause_and_do_not_run(
     invoke: Callable[..., Result], cfg: Config, monkeypatch: pytest.MonkeyPatch,
     args: tuple[str, ...], target: str,
 ) -> None:
-    """Catches manual wake/refresh bypassing travel mode or failing without explanation."""
+    """Catches refresh or dry runs bypassing travel mode or failing without explanation."""
     Store(cfg.paths.db_path).init_schema()
     assert invoke("travel", "set", "Asia/Tokyo").exit_code == EXIT_OK
     job = Mock()
@@ -273,8 +274,53 @@ def test_manual_commands_explain_pause_and_do_not_run(
     assert "Paused while traveling (Asia/Tokyo)" in result.output
     fetch.assert_not_called()
     job.assert_not_called()
-    # A paused manual wake must not leave intent to fire after returning home.
     assert load_manual(cfg, datetime.now(NYC_TZ), dry_run=True) is None
+
+
+@pytest.mark.parametrize("day", [(), ("--date", "2026-10-16")], ids=["implicit", "explicit"])
+def test_manual_wake_replaces_destination_fallback_only(
+    invoke: Callable[..., Result], cfg: Config, ha: Mock, day: tuple[str, ...],
+) -> None:
+    from commutecompass.travel_wake import load_destination
+
+    # Already 05:00 on the 16th in Tokyo. A later manual wake must beat local noon.
+    now = _nyc(2026, 10, 15, 16)
+    travel = set_travel(cfg, "Asia/Tokyo")
+    with patch("commutecompass.timeutil.now_nyc", return_value=now):
+        fallback, _ = publish(cfg, now=now)
+        assert fallback.source == "fallback" and fallback.day == date(2026, 10, 16)
+        result = invoke("alarm", "wake", "--leave", "13:30", "--snoozes", "2", *day)
+        assert result.exit_code == EXIT_OK, result.output
+        stored = load_destination(cfg, travel)
+        assert stored is not None and stored.source == "manual"
+        assert stored.wake_at == datetime(2026, 10, 16, 4, 10, tzinfo=UTC)
+        assert stored.deadline_at == datetime(2026, 10, 16, 4, 30, tzinfo=UTC)
+        assert stored.manual_snoozes == 2
+        # The next timer must not revert to the fallback.
+        refreshed, _ = publish(cfg, now=now + timedelta(minutes=1))
+        assert refreshed.source == "manual" and refreshed.manual_snoozes == 2
+    ha.assert_not_called()
+    assert load_last_publish(cfg) is None
+    assert load_manual(cfg, now, dry_run=True) is None
+
+
+def test_manual_wake_unreadable_travel_saves_no_intent(
+    invoke: Callable[..., Result], cfg: Config, tmp_path: Path, ha: Mock,
+) -> None:
+    from commutecompass.travel_wake import load_destination
+
+    travel = set_travel(cfg, "Asia/Tokyo")
+    path = _state_file(tmp_path)
+    original = path.read_bytes()
+    path.write_text("{not json")
+    now = _nyc(2026, 10, 15, 16)
+    with patch("commutecompass.timeutil.now_nyc", return_value=now):
+        result = invoke("alarm", "wake", "--leave", "10am", "--date", "2026-10-16")
+    assert result.exit_code == EXIT_TRANSIENT, result.output
+    ha.assert_not_called()
+    assert load_manual(cfg, now, dry_run=True) is None
+    path.write_bytes(original)  # Verify no hidden intent when the same generation is readable again.
+    assert load_destination(cfg, travel) is None
 
 
 def test_scheduled_jobs_resume_after_clear(
